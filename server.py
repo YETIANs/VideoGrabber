@@ -180,10 +180,7 @@ PLATFORMS = [
     ("kuaishou", "快手", "https://www.kuaishou.com", ("kuaishou.com",)),
     ("x", "X", "https://x.com", ("x.com", "twitter.com")),
     ("tiktok", "TikTok", "https://www.tiktok.com", ("tiktok.com",)),
-    ("netease", "网易云", "https://music.163.com", ("music.163.com",)),
-    ("qqmusic", "QQ音乐", "https://y.qq.com", ("y.qq.com",)),
     ("instagram", "Instagram", "https://www.instagram.com", ("instagram.com",)),
-    ("vimeo", "Vimeo", "https://vimeo.com", ("vimeo.com",)),
 ]
 
 
@@ -1533,6 +1530,32 @@ def _probe_video(ff, path, timeout=20):
         return 0, 0, 0.0, 0.0
 
 
+def _explain_error(msg):
+    """把 ffmpeg 的英文报错翻成人话，翻不了就返回 None。"""
+    m = (msg or "").lower()
+    if "no such file" in m or "cannot open" in m:
+        return "找不到源文件，可能已经被删掉了"
+    if "moov atom not found" in m or "invalid data" in m:
+        return "视频文件损坏或没下载完整，读不出来"
+    if "no space left" in m:
+        return "磁盘空间不足，清理一下再试"
+    if "does not contain any stream" in m or "no video" in m:
+        return "这个文件里没有视频画面，没法压缩"
+    if "permission denied" in m:
+        return "文件被占用，关掉正在播放它的程序再试"
+    if "unknown encoder" in m or "encoder not found" in m:
+        return "当前 ffmpeg 缺少需要的编码器，换个压缩方式试试"
+    if "invalid argument" in m:
+        return "参数不合法，检查一下分辨率和帧率"
+    return None
+
+
+def _fail(tid, err):
+    """统一的失败处理：能给中文说明就给，给不出才显示原文。"""
+    raw = str(err)
+    set_task(tid, state="error", stage=(_explain_error(raw) or raw)[:200], progress=100)
+
+
 def _min_video_kbps(height, fps=30):
     """按目标分辨率和帧率算出可接受的最低视频码率。"""
     try:
@@ -1763,6 +1786,16 @@ def _compress_video_job(tid, src, out_dir, base, height, fps, crf, target_mb):
         final = os.path.join(out_dir, base + ".mp4")
 
         total = _video_duration(ff, src) or 0
+
+        # 先确认里面有画面，纯音频或坏文件在这里就拦下来，别等 ffmpeg 跑到一半
+        sw, sh, _sf, sd = _probe_video(ff, src)
+        if sw <= 0 or sh <= 0:
+            raise RuntimeError("这个文件里没有视频画面（可能是纯音频或文件损坏），没法压缩")
+        if sd <= 0:
+            raise RuntimeError("读不出视频时长，文件可能损坏，没法压缩")
+        if total <= 0:
+            total = sd
+
         vf = []
         if height:
             try:
@@ -1859,7 +1892,7 @@ def _compress_video_job(tid, src, out_dir, base, height, fps, crf, target_mb):
                  file=os.path.basename(final),
                  size=os.path.getsize(final), note=note)
     except Exception as e:
-        set_task(tid, state="error", stage=str(e)[:200], progress=100)
+        _fail(tid, e)
 
 
 def _video_duration(ff, path, timeout=20):
