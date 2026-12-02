@@ -208,6 +208,7 @@
   .dropinner b{display:block;font-size:13px;color:var(--text);font-weight:500;margin-bottom:4px}
   .dropinner span{font-size:11.5px;color:var(--faint)}
   .nw{white-space:nowrap;display:inline}
+  .dropinner b.nw{display:inline}
   .gifopts{margin-top:14px}
   .gifinfo{
     font-size:12px;color:#4a4a54;background:#f7f7f9;border-radius:8px;
@@ -246,6 +247,13 @@
   .cmpunit{height:32px;border:1px solid var(--line);border-radius:8px;padding:0 6px;
     font-family:inherit;font-size:12.5px;color:var(--text);background:#fff}
   .cmphint{font-size:12px;color:var(--faint);height:32px;display:flex;align-items:center}
+  .imgprev{
+    margin-bottom:12px;background:#f0f0f3;border-radius:10px;
+    display:flex;align-items:center;justify-content:center;padding:10px;min-height:120px
+  }
+  .imgprev img{max-width:100%;max-height:280px;border-radius:6px;display:block}
+  body.dark .imgprev{background:#232328}
+  input[type=range]{width:100%;accent-color:#2a6df4}
   .preview{margin-bottom:14px}
   .preview video{
     width:100%;max-height:320px;background:#000;border-radius:10px;
@@ -258,6 +266,7 @@
   .pvtime{font-variant-numeric:tabular-nums;color:#4a4a54}
   .pvbtns{display:flex;gap:6px;margin-left:auto}
   body.dark .pvtime{color:#b8b8c4}
+  body.dark .imgprev img{box-shadow:0 0 0 1px #3a3a42}
   .upcache{margin-top:16px;padding-top:14px;border-top:1px solid #f0f0f2}
   .uphead{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--faint)}
   .uphead span:first-child{color:#4a4a54}
@@ -384,12 +393,13 @@
           <button class="tab" data-mode="trim">裁剪</button>
           <button class="tab" data-mode="audio">抽音频</button>
           <button class="tab" data-mode="convert">转格式</button>
+          <button class="tab" data-mode="image">图片</button>
         </span>
         <button class="btn ghost sm" id="gifreset" hidden>换一个</button>
       </span>
     </div>
     <div class="drop" id="gifdrop">
-      <input type="file" id="giffile" accept="video/*" hidden>
+      <input type="file" id="giffile" accept="video/*,audio/*,image/*,.mkv,.flv,.ts,.heic,.heif" hidden>
       <div class="dropinner">
         <b>把视频拖进来</b>
         <span>或点这里选择文件 · mp4 / mov / mkv / webm / avi，最大 <b id="maxup" class="nw">8</b><span class="nw"> GB</span></span>
@@ -618,6 +628,45 @@
         <div class="gifmeta">
           <a class="btn ghost sm" id="convdl" download>下载文件</a>
           <span id="convsize"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="gifopts" id="imgopts" hidden>
+      <div class="gifinfo" id="imginfo"></div>
+      <div class="imgprev" id="imgprev" hidden>
+        <img id="imgview" alt="">
+      </div>
+      <div class="gifrow">
+        <label>转成
+          <select id="imgtarget">
+            <option value="webp" selected>WebP（体积小）</option>
+            <option value="jpg">JPG（通用）</option>
+            <option value="png">PNG（无损/透明）</option>
+            <option value="avif">AVIF（最小）</option>
+            <option value="bmp">BMP</option>
+            <option value="tiff">TIFF</option>
+          </select>
+        </label>
+        <label>质量 <b id="imgqval">82</b>
+          <input id="imgquality" type="range" min="1" max="100" value="82">
+        </label>
+        <label>最大边长（像素）
+          <input id="imgmax" type="number" min="16" max="8192" placeholder="不缩放">
+        </label>
+        <label>说明
+          <span class="cmphint">JPG/BMP 会填白底</span>
+        </label>
+      </div>
+      <div class="gifactions">
+        <button class="btn" id="imggo">开始转换</button>
+        <button class="btn ghost sm" id="imgcancel" hidden>取消</button>
+        <span class="gifprog" id="imgprog"></span>
+      </div>
+      <div class="gifresult" id="imgresult" hidden>
+        <div class="gifmeta">
+          <a class="btn ghost sm" id="imgdl" download>下载图片</a>
+          <span id="imgsize"></span>
         </div>
       </div>
     </div>
@@ -1093,9 +1142,9 @@ $("#giffile").onchange = e => {
 };
 
 async function handleGifFile(file){
-  const okExt = /\.(mp4|mov|mkv|webm|avi|flv|m4v|ts|wmv)$/i.test(file.name);
+  const okExt = /\.(mp4|mov|mkv|webm|avi|flv|m4v|ts|wmv|mp3|m4a|wav|aac|flac|ogg|opus|wma|jpg|jpeg|png|webp|avif|bmp|tiff|tif|gif|heic|heif|jfif|ico)$/i.test(file.name);
   if(!/^video\//i.test(file.type || "") && !okExt){
-    showMsg("这个文件看着不是视频", "err"); return;
+    showMsg("这个文件看着不是音视频", "err"); return;
   }
   if(file.size > UPLOAD_MAX_BYTES){
     showMsg("文件超过上限（" + Math.round(UPLOAD_MAX_BYTES / 1024 / 1024 / 1024) + " GB）", "err"); return;
@@ -1127,6 +1176,19 @@ async function handleGifFile(file){
         catch(e){ return reject(new Error("服务器返回异常")); }
         if(d.error){ showMsg(d.error, "err"); return resolve(); }
         gifFile = d.name;
+        // 按文件类型自动切到合适的标签
+        (function(){
+          const n = d.name.toLowerCase();
+          let mode = null;
+          if(/\.(jpg|jpeg|png|webp|avif|bmp|tiff|tif|gif|heic|heif|jfif|ico)$/.test(n)) mode = "image";
+          else if(/\.(mp3|m4a|wav|aac|flac|ogg|opus|wma)$/.test(n)) mode = "audio";
+          if(mode && mode !== activeMode){
+            activeMode = mode;
+            document.querySelectorAll(".tab").forEach(x => {
+              x.classList.toggle("on", x.dataset.mode === mode);
+            });
+          }
+        })();
         const tip = "已上传：" + d.name + " · " + fmtSize(d.size);
         $("#gifinfo").textContent = tip;
         $("#cmpinfo").textContent = tip;
@@ -1466,7 +1528,7 @@ if(qs.get("url")){
 
 // ================= 本地处理扩展（裁剪 / 抽音频 / 转格式 / 预览器 / 深色 / 拖拽） =================
 const OPTS_MAP = { gif: "#gifopts", compress: "#cmpopts", trim: "#trimopts",
-                   audio: "#audioopts", convert: "#convopts" };
+                   audio: "#audioopts", convert: "#convopts", image: "#imgopts" };
 
 function showOpts(){
   Object.values(OPTS_MAP).forEach(id => { const el = $(id); if(el) el.hidden = true; });
@@ -1630,6 +1692,35 @@ document.addEventListener("drop", e => {
     try{ localStorage.setItem(KEY, dark ? "dark" : "light"); }catch(e){}
   };
 })();
+
+
+// ---------- 图片转格式 ----------
+const UI_IMG = {btn:"#imggo", cancel:"#imgcancel", prog:"#imgprog",
+                result:"#imgresult", dl:"#imgdl", size:"#imgsize"};
+
+function loadImgPreview(){
+  const box = $("#imgprev"), img = $("#imgview");
+  if(!box || !img) return;
+  const isImg = /\.(jpg|jpeg|png|webp|avif|bmp|tiff|tif|gif|jfif)$/i.test(gifFile || "");
+  if(!gifFile || !isImg){ box.hidden = true; img.removeAttribute("src"); return; }
+  img.src = "/preview?n=" + encodeURIComponent(gifFile);
+  box.hidden = false;
+}
+
+const _origShowOpts = showOpts;
+showOpts = function(){
+  _origShowOpts();
+  const el = $("#imgopts");
+  if(el && !el.hidden) loadImgPreview();
+};
+
+$("#imgquality").oninput = () => { $("#imgqval").textContent = $("#imgquality").value; };
+
+$("#imggo").onclick = () => runJob("/api/imgconvert", {
+  target: $("#imgtarget").value,
+  quality: +$("#imgquality").value,
+  maxsize: $("#imgmax").value || null
+}, UI_IMG);
 
 </script>
 </body>

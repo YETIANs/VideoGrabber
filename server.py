@@ -89,9 +89,6 @@ COOKIE_FILE = os.path.join(DATA_DIR, "cookies.txt")
 COOKIE_PLATFORMS = [
     ("bilibili", "B站", ("bilibili.com",), "登录后可下 1080P（未登录只有 480P）"),
     ("x", "X / Twitter", ("x.com", "twitter.com"), "强制登录，否则拿不到视频"),
-    ("qqmusic", "QQ音乐", ("y.qq.com", "qq.com"), "未登录只给试听，取不到播放地址"),
-    ("netease", "网易云音乐", ("music.163.com", "163.com"), "不登录也能下 128k"),
-    ("vimeo", "Vimeo", ("vimeo.com",), "只对登录用户开放"),
     ("instagram", "Instagram", ("instagram.com",), "部分内容需要登录"),
     ("douyin", "抖音", ("douyin.com",), "一般不需要，风控时可试"),
     ("youtube", "YouTube", ("youtube.com",), "一般不需要"),
@@ -714,7 +711,7 @@ def ytdlp_options(info):
         if h:
             heights.add(int(h))
 
-    # 没有任何视频轨 = 纯音频站（网易云 / SoundCloud 等）
+    # 没有任何视频轨 = 纯音频站（播客 / 音乐站）
     if not heights:
         abr = info.get("abr") or 0
         try:
@@ -1361,14 +1358,19 @@ def upload_dir():
 
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv", ".m4v", ".ts", ".wmv"}
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg", ".opus", ".wma"}
+ALL_UPLOAD_EXTS = VIDEO_EXTS | AUDIO_EXTS
 
 
 def safe_upload_name(fn):
     base = os.path.basename(fn or "video")
     stem, ext = os.path.splitext(base)
     ext = ext.lower()
-    if ext not in VIDEO_EXTS:
-        ext = ".mp4"
+    # 认识的扩展名原样保留；不认识的只要格式正常也保留，别偷偷改成 .mp4
+    allowed = ALL_UPLOAD_EXTS | globals().get("IMG_EXTS", set())
+    if ext not in allowed:
+        if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
+            ext = ".mp4"
     stem = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", stem).strip(" .") or "video"
     return stem[:60] + ext
 
@@ -1765,6 +1767,112 @@ def _convert_job(tid, src, out_dir, base, target="mp4"):
                  note=f"→ {target.upper()}")
     except Exception as e:
         set_task(tid, state="error", stage=str(e)[:200], progress=100)
+
+
+IMG_TARGETS = {
+    "jpg":  ("JPEG", ".jpg"),
+    "jpeg": ("JPEG", ".jpg"),
+    "png":  ("PNG", ".png"),
+    "webp": ("WEBP", ".webp"),
+    "avif": ("AVIF", ".avif"),
+    "bmp":  ("BMP", ".bmp"),
+    "tiff": ("TIFF", ".tiff"),
+}
+
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".tiff", ".tif",
+            ".gif", ".heic", ".heif", ".ico", ".jfif"}
+
+
+def img_convert_job(tid, src, out_dir, base, target="webp", quality=82, maxsize=None):
+    """图片转格式。用 Pillow，比 ffmpeg 支持得全（webp/avif 都能出）。"""
+    with TASK_SEM:
+        try:
+            try:
+                from PIL import Image
+            except ImportError:
+                raise RuntimeError("缺少 Pillow，没法处理图片，重装一下程序")
+
+            tgt = (target or "webp").lower()
+            if tgt not in IMG_TARGETS:
+                tgt = "webp"
+            pil_fmt, ext = IMG_TARGETS[tgt]
+
+            set_task(tid, state="downloading", stage="读取图片", progress=10)
+            try:
+                im = Image.open(src)
+                im.load()
+            except Exception as e:
+                raise RuntimeError(f"这张图片打不开，可能损坏或格式不支持（{e}）")
+
+            ow, oh = im.size
+            if ow <= 0 or oh <= 0:
+                raise RuntimeError("图片尺寸异常，没法转换")
+
+            # 只在动图时提示会丢帧
+            animated = bool(getattr(im, "is_animated", False))
+
+            try:
+                ms = int(maxsize) if maxsize else 0
+            except (TypeError, ValueError):
+                ms = 0
+            if ms >= 16 and max(ow, oh) > ms:
+                set_task(tid, stage="缩放", progress=35)
+                im.thumbnail((ms, ms), Image.LANCZOS)
+
+            # JPEG / BMP 不支持透明，铺白底
+            if pil_fmt in ("JPEG", "BMP") and im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                bg.paste(im, mask=im.split()[-1])
+                im = bg
+            elif im.mode == "P" and pil_fmt in ("WEBP", "AVIF", "PNG"):
+                im = im.convert("RGBA")
+            elif im.mode not in ("RGB", "RGBA", "L", "LA"):
+                im = im.convert("RGB")
+
+            os.makedirs(out_dir, exist_ok=True)
+            final = os.path.join(out_dir, unique_base(out_dir, base) + ext)
+
+            set_task(tid, stage=f"转 {tgt.upper()}", progress=60)
+            try:
+                q = max(1, min(100, int(quality or 82)))
+            except (TypeError, ValueError):
+                q = 82
+
+            save_kw = {}
+            if pil_fmt == "JPEG":
+                save_kw = {"quality": q, "optimize": True, "progressive": True}
+            elif pil_fmt == "WEBP":
+                save_kw = {"quality": q, "method": 6}
+            elif pil_fmt == "AVIF":
+                save_kw = {"quality": q}
+            elif pil_fmt == "PNG":
+                save_kw = {"optimize": True}
+            elif pil_fmt == "TIFF":
+                save_kw = {"compression": "tiff_lzw"}
+
+            try:
+                im.save(final, pil_fmt, **save_kw)
+            except Exception as e:
+                msg = str(e).lower()
+                if "avif" in msg or "webp" in msg:
+                    raise RuntimeError(
+                        f"当前 Pillow 不支持输出 {tgt.upper()}，换成 PNG 或 JPG 试试")
+                raise RuntimeError(f"保存失败：{e}")
+
+            if not os.path.isfile(final) or os.path.getsize(final) <= 0:
+                raise RuntimeError("输出文件是空的，转换失败")
+
+            in_sz = os.path.getsize(src)
+            out_sz = os.path.getsize(final)
+            nw, nh = im.size
+            note = f"{nw}×{nh} · {in_sz // 1024}KB→{out_sz // 1024}KB"
+            if animated:
+                note += " · 动图只保留首帧"
+            set_task(tid, state="done", progress=100, stage="完成",
+                     file=os.path.basename(final), size=out_sz, note=note)
+        except Exception as e:
+            _fail(tid, e)
 
 
 def compress_video_job(tid, src, out_dir, base, height, fps, crf, target_mb):
@@ -2523,6 +2631,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "任务已结束"}, 400)
             return self._json({"error": "任务不在运行"}, 400)
 
+        if p.path == "/api/imgconvert":
+            fn = os.path.basename(body.get("file") or "")
+            src = os.path.join(upload_dir(), fn)
+            if not fn or not os.path.isfile(src):
+                return self._json({"error": "先上传一张图片"}, 400)
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in IMG_EXTS:
+                return self._json({"error": "这个文件不是图片"}, 400)
+            base = os.path.splitext(fn)[0]
+            tid = hashlib.md5(f"i{time.time()}{fn}".encode()).hexdigest()[:12]
+            set_task(tid, state="queued", stage="排队中", progress=0, kind="image")
+            threading.Thread(
+                target=img_convert_job,
+                args=(tid, src, load_out(), base,
+                      body.get("target") or "webp",
+                      body.get("quality"), body.get("maxsize")),
+                daemon=True).start()
+            return self._json({"id": tid})
+
         if p.path == "/api/trim":
             fn = os.path.basename(body.get("file") or "")
             src = os.path.join(upload_dir(), fn)
@@ -2809,7 +2936,7 @@ def main():
     print(f"  保存目录      →  {load_out()}")
     print(f"  ffmpeg        →  {ff or '未找到（将只下载单文件低码率版）'}")
     print(f"  yt-dlp        →  {'已就绪（支持 YouTube 等 1800+ 站点）' if _ytdlp_available() else '未安装，仅国内平台可用'}")
-    print(f"  cookies.txt   →  {'已就绪' if os.path.isfile(COOKIE_FILE) else '未提供（X / Vimeo 等需登录的站点用不了）'}")
+    print(f"  cookies.txt   →  {'已就绪' if os.path.isfile(COOKIE_FILE) else '未提供（X 等需登录的站点用不了）'}")
     print(f"  浏览器扩展    →  {ext or '未找到'}")
     print("=" * 56)
 
