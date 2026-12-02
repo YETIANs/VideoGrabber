@@ -401,8 +401,8 @@
     <div class="drop" id="gifdrop">
       <input type="file" id="giffile" accept="video/*,audio/*,image/*,.mkv,.flv,.ts,.heic,.heif" hidden>
       <div class="dropinner">
-        <b>把视频拖进来</b>
-        <span>或点这里选择文件 · mp4 / mov / mkv / webm / avi，最大 <b id="maxup" class="nw">8</b><span class="nw"> GB</span></span>
+        <b id="droptitle">把视频拖进来</b>
+        <span id="dropsub">或点这里选择文件 · mp4 / mov / mkv / webm / avi，最大 <b id="maxup" class="nw">8</b><span class="nw"> GB</span></span>
       </div>
     </div>
     <div class="gifopts" id="gifopts" hidden>
@@ -1530,8 +1530,30 @@ if(qs.get("url")){
 const OPTS_MAP = { gif: "#gifopts", compress: "#cmpopts", trim: "#trimopts",
                    audio: "#audioopts", convert: "#convopts", image: "#imgopts" };
 
+const DROP_TEXT = {
+  gif:      ["把视频拖进来", "mp4 / mov / mkv / webm / avi"],
+  compress: ["把视频拖进来", "mp4 / mov / mkv / webm / avi"],
+  trim:     ["把视频拖进来", "mp4 / mov / mkv / webm / avi"],
+  convert:  ["把视频拖进来", "mp4 / mov / mkv / webm / avi"],
+  audio:    ["把视频或音频拖进来", "mp4 / mov / mp3 / m4a / wav"],
+  image:    ["把图片拖进来", "jpg / png / webp / avif / bmp / heic"]
+};
+
+function updateDropHint(){
+  const t = DROP_TEXT[activeMode] || DROP_TEXT.gif;
+  const title = $("#droptitle"), sub = $("#dropsub");
+  if(title) title.textContent = t[0];
+  if(sub){
+    const cap = Math.round(UPLOAD_MAX_BYTES / 1024 / 1024 / 1024) || 8;
+    sub.innerHTML = "或点这里选择文件 · " + t[1]
+      + '，最大 <b id="maxup" class="nw">' + cap
+      + '</b><span class="nw"> GB</span>';
+  }
+}
+
 function showOpts(){
   Object.values(OPTS_MAP).forEach(id => { const el = $(id); if(el) el.hidden = true; });
+  updateDropHint();
   if(gifFile && OPTS_MAP[activeMode]){
     const el = $(OPTS_MAP[activeMode]);
     if(el) el.hidden = false;
