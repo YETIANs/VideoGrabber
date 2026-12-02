@@ -43,7 +43,6 @@ def _is_system_dir(p):
         parts = [x.lower() for x in pathlib.Path(p).parts]
     except Exception:
         return False
-    low = "\\".join(parts)
     return ("program files" in parts
             or "program files (x86)" in parts
             or "programdata" in parts
@@ -1158,6 +1157,25 @@ def expand_short(url, timeout=8):
         return None
 
 
+IMG_LINK_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heic")
+
+
+def split_images(links):
+    """把图片链接从一堆直链里挑出来。
+
+    小红书图文、快手图集、Pixiv 这类返回的全是图片，
+    如果直接塞进 classify() 会被当成视频流，下载下来是个 .mp4 后缀的图片。
+    """
+    imgs, rest = [], []
+    for u in links:
+        p = u.split("?")[0].split("#")[0].lower()
+        if p.endswith(IMG_LINK_EXTS):
+            imgs.append({"url": u, "label": "图片", "qn": 0})
+        else:
+            rest.append(u)
+    return imgs, rest
+
+
 def classify(links):
     videos, audios, mp4s = [], [], []
     for u in links:
@@ -1392,7 +1410,6 @@ def _gif_cmd(ff, src, out, fps, width, start, duration):
 def _render_gif(tid, ff, src, out, fps, width, start, duration, pct_from, pct_to):
     """跑一次转换，带进度。"""
     cmd = _gif_cmd(ff, src, out, fps, width, start, duration)
-    total = _video_duration(ff, src) or 0
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True,
                             encoding="utf-8", errors="replace",
@@ -1549,6 +1566,18 @@ def _explain_error(msg):
         return "当前 ffmpeg 缺少需要的编码器，换个压缩方式试试"
     if "invalid argument" in m:
         return "参数不合法，检查一下分辨率和帧率"
+    if "certificate_verify" in m or "ssl" in m:
+        return "证书校验失败，可能是网络代理或防火墙拦了，换条网络试试"
+    if "timed out" in m or "timeout" in m:
+        return "连接超时，服务器没响应，稍后再试"
+    if "name or service not known" in m or "getaddrinfo" in m or "nodename" in m:
+        return "域名解析失败，检查一下网络"
+    if "connection refused" in m or "connection reset" in m:
+        return "连接被拒绝或中断，链接可能失效了"
+    if "404" in m or "not found" in m:
+        return "文件不存在，链接可能已经过期"
+    if "403" in m or "forbidden" in m:
+        return "服务器拒绝访问（403），这个链接可能需要 cookie 或已失效"
     return None
 
 
@@ -1590,6 +1619,14 @@ def _trim_job(tid, src, out_dir, base, start, duration, mode="reencode"):
         ff = find_ffmpeg()
         if not ff:
             raise RuntimeError("没有 ffmpeg，无法裁剪")
+        # 图片也能被 ffmpeg 当单帧视频读，所以先按扩展名挡掉
+        if os.path.splitext(src)[1].lower() in IMG_EXTS:
+            raise RuntimeError("这是图片不是视频，切到「图片」标签去转格式")
+        # 再确认里面真有视频流，别等 ffmpeg 跑到一半才报错
+        _pw, _ph, _pf, _pd = _probe_video(ff, src)
+        if _pw <= 0 or _ph <= 0:
+            raise RuntimeError("这个文件里没有视频画面，换个操作试试")
+
         os.makedirs(out_dir, exist_ok=True)
         total = _video_duration(ff, src) or 0
         st = max(0.0, float(start or 0))
@@ -1664,6 +1701,14 @@ def _audio_job(tid, src, out_dir, base, fmt="mp3", start=None, duration=None):
         ff = find_ffmpeg()
         if not ff:
             raise RuntimeError("没有 ffmpeg，无法提取音频")
+                # 图片也能被 ffmpeg 当单帧视频读，所以先按扩展名挡掉
+        if os.path.splitext(src)[1].lower() in IMG_EXTS:
+            raise RuntimeError("这是图片不是视频，切到「图片」标签去转格式")
+        # 再确认里面真有视频流，别等 ffmpeg 跑到一半才报错
+        _pw, _ph, _pf, _pd = _probe_video(ff, src)
+        if _pw <= 0 or _ph <= 0:
+            raise RuntimeError("这个文件里没有视频画面，换个操作试试")
+
         os.makedirs(out_dir, exist_ok=True)
         fmt = fmt if fmt in AUDIO_CODEC else "mp3"
         codec, ext = AUDIO_CODEC[fmt]
@@ -1731,6 +1776,14 @@ def _convert_job(tid, src, out_dir, base, target="mp4"):
         ff = find_ffmpeg()
         if not ff:
             raise RuntimeError("没有 ffmpeg，无法转格式")
+                # 图片也能被 ffmpeg 当单帧视频读，所以先按扩展名挡掉
+        if os.path.splitext(src)[1].lower() in IMG_EXTS:
+            raise RuntimeError("这是图片不是视频，切到「图片」标签去转格式")
+        # 再确认里面真有视频流，别等 ffmpeg 跑到一半才报错
+        _pw, _ph, _pf, _pd = _probe_video(ff, src)
+        if _pw <= 0 or _ph <= 0:
+            raise RuntimeError("这个文件里没有视频画面，换个操作试试")
+
         os.makedirs(out_dir, exist_ok=True)
         target = target if target in CONVERT_PRESET else "mp4"
         codec, ext = CONVERT_PRESET[target]
@@ -1872,6 +1925,62 @@ def img_convert_job(tid, src, out_dir, base, target="webp", quality=82, maxsize=
             set_task(tid, state="done", progress=100, stage="完成",
                      file=os.path.basename(final), size=out_sz, note=note)
         except Exception as e:
+            _fail(tid, e)
+
+
+IMG_ALIAS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heic")
+
+
+def _is_image_bytes(head):
+    """看文件头判断是不是真图片，防着服务器返回一坨 HTML 错误页。"""
+    if not head or len(head) < 12:
+        return False
+    return (head[:3] == b"\xff\xd8\xff"                       # jpeg
+            or head[:8] == b"\x89PNG\r\n\x1a\n"               # png
+            or head[:4] == b"RIFF"                            # webp
+            or head[:6] in (b"GIF87a", b"GIF89a")             # gif
+            or head[4:8] == b"ftyp")                          # avif/heic
+
+
+def img_download_job(tid, url, out_dir, name):
+    """下载单张图片（图集里的一张）。"""
+    with DL_SEM:
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            path = url.split("?")[0].split("#")[0].lower()
+            ext = ".jpg"
+            for e in IMG_ALIAS:
+                if path.endswith(e):
+                    ext = ".jpg" if e == ".jpeg" else e
+                    break
+
+            base = unique_base(out_dir, name)
+            final = os.path.join(out_dir, base + ext)
+            tmp = final + ".part"
+
+            set_task(tid, state="downloading", stage="下载图片", progress=5)
+            save_stream(url, tmp, lambda g, t: set_task(
+                tid, progress=min(95, 5 + int(g * 90 / t)) if t else 50))
+
+            if not os.path.isfile(tmp) or os.path.getsize(tmp) < 64:
+                raise RuntimeError("下下来是空的，图片链接可能过期了")
+
+            with open(tmp, "rb") as f:
+                head = f.read(16)
+            if not _is_image_bytes(head):
+                raise RuntimeError("服务器返回的不是图片，链接可能失效或需要 cookie")
+
+            os.replace(tmp, final)
+            sz = os.path.getsize(final)
+            set_task(tid, state="done", progress=100, stage="完成",
+                     file=os.path.basename(final), size=sz,
+                     note=f"{sz // 1024} KB")
+        except Exception as e:
+            try:
+                if os.path.isfile(final + ".part"):
+                    os.remove(final + ".part")
+            except Exception:
+                pass
             _fail(tid, e)
 
 
@@ -2127,16 +2236,22 @@ def parse_via_site(url, extracted):
                 links = []
     if not links:
         return None
-    videos, audios, mp4s = classify(links)
+    images, rest = split_images(links)
+    videos, audios, mp4s = classify(rest)
     title = fetch_title(url)
     out = {"ok": True, "url": url, "extracted": extracted, "via": "site",
            "title": title or "", "videos": videos, "audios": audios,
-           "mp4s": mp4s,
+           "mp4s": mp4s, "images": images,
            "suggest": safe_name(title) if title else suggest_name(url),
            "best": (videos[0]["label"] if videos else
                     (mp4s[0]["label"] if mp4s else "未知"))}
     # 只有音频没有视频，多半是平台要 cookie 了，别让用户以为下到了正片
-    if not videos and not mp4s:
+    if images:
+        # 图集：提示有多少张
+        out["best"] = f"{len(images)} 张图片"
+        if not videos and not mp4s and not audios:
+            out["warning"] = f"这是图文/图集，共 {len(images)} 张图，下面可以逐张或一键全下"
+    elif not videos and not mp4s:
         out["warning"] = ("只解析到音频，视频流没拿到。抖音、小红书这类平台现在需要 cookie，"
                           "先点「装插件」导出一次再导入") if audios else \
                          "没解析到可下载的内容，链接可能失效，或者这个平台需要 cookie"
@@ -2631,6 +2746,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "任务已结束"}, 400)
             return self._json({"error": "任务不在运行"}, 400)
 
+        if p.path == "/api/img":
+            u = (body.get("url") or "").strip()
+            if not u.lower().startswith(("http://", "https://")):
+                return self._json({"error": "缺少图片链接"}, 400)
+            name = safe_name(body.get("name") or "image")
+            tid = uuid.uuid4().hex[:12]
+            set_task(tid, state="queued", stage="排队中", progress=0, kind="image")
+            threading.Thread(target=img_download_job, daemon=True,
+                             args=(tid, u, load_out(), name)).start()
+            return self._json({"id": tid})
+
         if p.path == "/api/imgconvert":
             fn = os.path.basename(body.get("file") or "")
             src = os.path.join(upload_dir(), fn)
@@ -2731,7 +2857,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"id": tid})
 
         if p.path == "/api/extension/store":
-            exe = _find_browser_exe("Edge")
             want = (body.get("browser") or "").lower()
             url = EXT_STORE_EDGE if want == "edge" else EXT_STORE_CHROME
             ok = open_in_browser(url)
