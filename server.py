@@ -61,18 +61,41 @@ def _writable(d):
         return False
 
 
-# 数据目录统一放 %LOCALAPPDATA%\VideoGrabber。
-# 源码跑和安装版跑共用同一份 cookie / 配置 —— 以前源码版用程序目录、
-# 安装版用 LocalAppData，两边各存各的，导入完换一种方式启动就"忘了"。
-# 便携版（U 盘）放一个 portable.flag 文件在 exe 旁边，就会改用程序目录。
-_portable = os.path.isfile(os.path.join(HERE, "portable.flag"))
-if _portable:
-    DATA_DIR = HERE
-else:
-    DATA_DIR = os.path.join(
-        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "VideoGrabber")
-    os.makedirs(DATA_DIR, exist_ok=True)
+# 数据目录：默认 %LOCALAPPDATA%\VideoGrabber，用户可以在设置里改成自己的文件夹
+# （cookies.txt 是隐私凭证，有人想自己指定放在哪）。
+# 指针文件 datadir.txt 固定留在默认目录，里面只写一行选了哪个目录。
+_DEFAULT_ROOT = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "VideoGrabber")
+os.makedirs(_DEFAULT_ROOT, exist_ok=True)
+_DATADIR_PTR = os.path.join(_DEFAULT_ROOT, "datadir.txt")
 
+_portable = os.path.isfile(os.path.join(HERE, "portable.flag"))
+
+
+def _read_datadir_ptr():
+    try:
+        with open(_DATADIR_PTR, encoding="utf-8") as f:
+            p = f.read().strip()
+        return os.path.expandvars(os.path.expanduser(p)) if p else ""
+    except Exception:
+        return ""
+
+
+def _resolve_data_dir():
+    # 便携版（U 盘）优先用程序目录
+    if _portable:
+        return HERE
+    custom = _read_datadir_ptr()
+    if custom:
+        try:
+            os.makedirs(custom, exist_ok=True)
+            return custom
+        except Exception:
+            pass  # 路径失效就退回默认
+    return _DEFAULT_ROOT
+
+
+DATA_DIR = _resolve_data_dir()
 DEFAULT_OUT = os.path.join(DATA_DIR, "downloads")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 PORT = 8765
@@ -87,6 +110,45 @@ NEED_COOKIE_HOSTS = ("twitter.com", "x.com", "vimeo.com", "instagram.com",
                      "y.qq.com",        # QQ 音乐未登录取不到播放地址
                      "bilibili.com")   # B 站登录后能拿 1080P
 COOKIE_FILE = os.path.join(DATA_DIR, "cookies.txt")
+
+
+def set_data_dir(new_path):
+    """改数据目录：写指针文件 + 重算派生路径 + 把现有 cookie/配置迁过去。"""
+    global DATA_DIR, DEFAULT_OUT, CONFIG_PATH, COOKIE_FILE, BROWSER_PROFILE
+    new_path = os.path.normpath(os.path.expandvars(os.path.expanduser(new_path)))
+    if not os.path.isabs(new_path):
+        raise ValueError("要填绝对路径")
+    try:
+        os.makedirs(new_path, exist_ok=True)
+    except Exception as e:
+        raise ValueError(f"这个目录建不了：{e}")
+    if not os.access(new_path, os.W_OK):
+        raise ValueError("这个目录没有写权限")
+
+    # 迁移已有数据（复制，不删原文件，留后路）
+    moved = []
+    old_dir = DATA_DIR
+    for nm in ("cookies.txt", "config.json"):
+        src = os.path.join(old_dir, nm)
+        dst = os.path.join(new_path, nm)
+        if os.path.isfile(src) and not os.path.isfile(dst):
+            try:
+                shutil.copy2(src, dst)
+                moved.append(nm)
+            except Exception:
+                pass
+
+    with open(_DATADIR_PTR, "w", encoding="utf-8") as f:
+        f.write(new_path)
+    DATA_DIR = new_path
+    DEFAULT_OUT = os.path.join(DATA_DIR, "downloads")
+    CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+    COOKIE_FILE = os.path.join(DATA_DIR, "cookies.txt")
+    BROWSER_PROFILE = os.path.join(DATA_DIR, "browser-profile")
+    return moved
+
+
+
 
 
 import base64
@@ -2639,6 +2701,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             save_out(pth)
             return self._json({"ok": True, "out": pth})
 
+        if p.path == "/api/datadir":
+            custom = _read_datadir_ptr()
+            return self._json({
+                "dir": DATA_DIR,
+                "default": _DEFAULT_ROOT,
+                "custom": bool(custom),
+                "portable": bool(_portable),
+                "error": None,
+            })
+
         if p.path == "/api/cookies":
             return self._json(cookie_status())
 
@@ -2762,6 +2834,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(
                     {"error": "这个链接没解析出可下载的内容，换个链接试试"}, 200)
             return self._json(result)
+        if p.path == "/api/datadir":
+            raw = (body.get("dir") or "").strip()
+            if not raw:
+                return self._json({"error": "目录不能为空"}, 400)
+            try:
+                moved = set_data_dir(raw)
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+            except Exception as e:
+                return self._json({"error": f"改目录失败：{e}"}, 500)
+            return self._json({"ok": True, "dir": DATA_DIR, "moved": moved})
+
         if p.path == "/api/cookies":
             text = body.get("content") or ""
             if not text.strip():
