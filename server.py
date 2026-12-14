@@ -2456,6 +2456,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         浏览器跨站 POST 一定会带 Origin，比对 Host 即可。
         自家扩展（chrome-extension://）放行。"""
         host = (self.headers.get("Host") or "").lower()
+
+        # DNS rebinding：攻击页面把 Host/Origin 都写成自己的域名（evil.com:8765），
+        # 只比对 Origin 和 Host 会放行。Host 必须是本机地址才算数。
+        _hn = host.split(":")[0].strip("[]")
+        if _hn not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+            return False
         org = (self.headers.get("Origin") or "")
         if org.startswith(("chrome-extension://", "moz-extension://")):
             return True
@@ -2566,6 +2572,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        if not self._same_origin():
+            return self._json({"error": "blocked: cross-origin request"}, 403)
         p = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(p.query)
 
