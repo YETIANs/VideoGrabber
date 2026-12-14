@@ -207,6 +207,18 @@
   .drop:hover,.drop.over{border-color:#16161a;background:#f4f4f6}
   .dropinner b{display:block;font-size:13px;color:var(--text);font-weight:500;margin-bottom:4px}
   .dropinner span{font-size:11.5px;color:var(--faint)}
+  .vaultrow{
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+    margin-top:10px;padding-top:10px;border-top:1px solid #f0f0f2
+  }
+  .vaultlabel{font-size:12px;color:#4a4a54}
+  .vaultrow input[type=password]{
+    flex:1;min-width:180px;height:32px;padding:0 10px;font-size:12px;
+    border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--text);
+    font-family:inherit;outline:none
+  }
+  .vaultrow input[type=password]:focus{border-color:var(--line-strong)}
+  body.dark .vaultrow input[type=password]{background:#242429;color:var(--text)}
   .nw{white-space:nowrap;display:inline}
   .dropinner b.nw{display:inline}
   .gifopts{margin-top:14px}
@@ -378,6 +390,14 @@
     <div class="browbox">
       <div class="browhead">浏览器（cookie 来源）</div>
       <div id="browlist"></div>
+    </div>
+    <div class="vaultrow">
+      <span class="vaultlabel">加密备份</span>
+      <input id="vaultpw" type="password" autocomplete="off"
+             placeholder="设一个口令（至少 8 位，别和平台密码一样）">
+      <button class="btn ghost sm" id="vaultexport">导出</button>
+      <label class="btn ghost sm" for="vaultfile">从备份恢复</label>
+      <input type="file" id="vaultfile" accept=".txt,.vgc,text/plain" hidden>
     </div>
     <p class="ckhint" id="ckhint"></p>
     <input type="file" id="ckfile" accept=".txt,text/plain" hidden>
@@ -1743,6 +1763,53 @@ $("#imggo").onclick = () => runJob("/api/imgconvert", {
   quality: +$("#imgquality").value,
   maxsize: $("#imgmax").value || null
 }, UI_IMG);
+
+
+// ---------- 加密备份 / 恢复 ----------
+$("#vaultexport").onclick = async () => {
+  const pw = $("#vaultpw").value || "";
+  if(pw.length < 8){ showMsg("口令至少 8 位", "err"); return; }
+  const btn = $("#vaultexport");
+  btn.disabled = true;
+  try{
+    const d = await api("/api/cookies/backup", {password: pw});
+    if(d.error){ showMsg(d.error, "err"); return; }
+    const blob = new Blob([d.data], {type: "text/plain"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    const ts = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    a.download = "cookies-backup-" + ts + ".vgc.txt";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    showMsg("已导出加密备份，口令要记住，丢了解不开", "info");
+  }catch(e){
+    showMsg("导出失败：" + e.message, "err");
+  }finally{
+    btn.disabled = false;
+  }
+};
+
+$("#vaultfile").onchange = async e => {
+  const f = e.target.files && e.target.files[0];
+  if(!f) return;
+  const pw = $("#vaultpw").value || "";
+  if(!pw){ showMsg("先在左侧输入导出口令", "err"); e.target.value = ""; return; }
+  try{
+    const data = (await f.text()).trim();
+    const d = await api("/api/cookies/restore", {password: pw, data: data});
+    if(d.error){ showMsg(d.error, "err"); }
+    else{
+      showMsg("已从备份恢复 " + (d.status && d.status.count || 0) + " 个域名的 cookie", "info");
+      loadCookieStatus();
+    }
+  }catch(err){
+    showMsg("恢复失败：" + err.message, "err");
+  }finally{
+    e.target.value = "";
+  }
+};
 
 </script>
 </body>

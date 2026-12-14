@@ -84,6 +84,78 @@ NEED_COOKIE_HOSTS = ("twitter.com", "x.com", "vimeo.com", "instagram.com",
                      "bilibili.com")   # B 站登录后能拿 1080P
 COOKIE_FILE = os.path.join(DATA_DIR, "cookies.txt")
 
+
+import base64
+import hashlib
+import os
+
+
+VAULT_MAGIC = b"VG_COOKIES_V1"
+VAULT_ITER = 210_000
+VAULT_SALT = 16
+VAULT_IV = 12
+VAULT_KEY_LEN = 32
+
+
+def vault_key(password, salt):
+    """口令 → 密钥。PBKDF2-HMAC-SHA256，和云析一样的 210000 轮。"""
+    if not password:
+        raise ValueError("要设一个口令")
+    if len(password) < 8:
+        raise ValueError("口令至少 8 位，短了容易被猜")
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, VAULT_ITER, VAULT_KEY_LEN)
+
+
+def vault_encrypt(plain, password):
+    """把明文加密成一段 base64：魔数|盐|IV|密文。"""
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        raise RuntimeError("缺少 cryptography，没法加密，重装一下程序")
+
+    salt = os.urandom(VAULT_SALT)
+    iv = os.urandom(VAULT_IV)
+    key = vault_key(password, salt)
+    ct = AESGCM(key).encrypt(iv, plain.encode("utf-8"), VAULT_MAGIC)
+    return base64.b64encode(VAULT_MAGIC + salt + iv + ct).decode("ascii")
+
+
+def vault_decrypt(data, password):
+    """解密；口令错或文件被改都会在这里被 GCM 的 tag 挡下来。"""
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        raise RuntimeError("缺少 cryptography，没法解密，重装一下程序")
+
+    blob = data.strip()
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except Exception:
+        raise ValueError("这不是有效的备份内容（不是 base64）")
+
+    if not raw.startswith(VAULT_MAGIC):
+        raise ValueError("这不是本程序导出的加密备份")
+
+    off = len(VAULT_MAGIC)
+    if len(raw) < off + VAULT_SALT + VAULT_IV + 16:
+        raise ValueError("备份文件不完整")
+    salt = raw[off:off + VAULT_SALT]
+    iv = raw[off + VAULT_SALT:off + VAULT_SALT + VAULT_IV]
+    ct = raw[off + VAULT_SALT + VAULT_IV:]
+
+    if not password:
+        raise ValueError("要输入导出口令")
+    key = vault_key(password, salt)
+    try:
+        plain = AESGCM(key).decrypt(iv, ct, VAULT_MAGIC)
+    except Exception:
+        raise ValueError("口令不对，或者备份文件被改过")
+    return plain.decode("utf-8")
+
+
+
+
 # 需要登录的平台清单（key 对应前端展示顺序）
 COOKIE_PLATFORMS = [
     ("bilibili", "B站", ("bilibili.com",), "登录后可下 1080P（未登录只有 480P）"),
@@ -2693,6 +2765,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 merged = _merge_cookie_text(old, text)
                 with open(COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
                     f.write(merged)
+            except Exception as e:
+                return self._json({"error": f"写入失败：{e}"}, 500)
+            return self._json({"ok": True, "status": cookie_status()})
+
+        if p.path == "/api/cookies/backup":
+            pw = body.get("password") or ""
+            if not os.path.isfile(COOKIE_FILE):
+                return self._json({"error": "还没有 cookie，先导入一批再备份"}, 400)
+            try:
+                with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                if not text.strip():
+                    return self._json({"error": "cookies.txt 是空的"}, 400)
+                data = vault_encrypt(text, pw)
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+            except Exception as e:
+                return self._json({"error": f"备份失败：{e}"}, 500)
+            return self._json({"ok": True, "data": data, "size": len(text)})
+
+        if p.path == "/api/cookies/restore":
+            pw = body.get("password") or ""
+            data = body.get("data") or ""
+            if not data.strip():
+                return self._json({"error": "没有收到备份内容"}, 400)
+            try:
+                text = vault_decrypt(data, pw)
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+            except Exception as e:
+                return self._json({"error": f"恢复失败：{e}"}, 500)
+            if not _valid_cookie_text(text):
+                return self._json({"error": "解密出来的内容不是 cookies.txt"}, 400)
+            try:
+                with open(COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
             except Exception as e:
                 return self._json({"error": f"写入失败：{e}"}, 500)
             return self._json({"ok": True, "status": cookie_status()})
