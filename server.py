@@ -61,13 +61,17 @@ def _writable(d):
         return False
 
 
-# 便携用法：数据放在程序目录；装到系统目录时改用 %LOCALAPPDATA%\VideoGrabber
-if _is_system_dir(HERE) or not _writable(HERE):
+# 数据目录统一放 %LOCALAPPDATA%\VideoGrabber。
+# 源码跑和安装版跑共用同一份 cookie / 配置 —— 以前源码版用程序目录、
+# 安装版用 LocalAppData，两边各存各的，导入完换一种方式启动就"忘了"。
+# 便携版（U 盘）放一个 portable.flag 文件在 exe 旁边，就会改用程序目录。
+_portable = os.path.isfile(os.path.join(HERE, "portable.flag"))
+if _portable:
+    DATA_DIR = HERE
+else:
     DATA_DIR = os.path.join(
         os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "VideoGrabber")
     os.makedirs(DATA_DIR, exist_ok=True)
-else:
-    DATA_DIR = HERE
 
 DEFAULT_OUT = os.path.join(DATA_DIR, "downloads")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
