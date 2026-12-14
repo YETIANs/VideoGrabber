@@ -2858,6 +2858,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             u = (body.get("url") or "").strip()
             if not u.lower().startswith(("http://", "https://")):
                 return self._json({"error": "缺少图片链接"}, 400)
+            if not _url_allowed(u):
+                return self._json(
+                    {"error": "只接受公开的 http/https 链接，内网地址不能下载"}, 400)
             name = safe_name(body.get("name") or "image")
             tid = uuid.uuid4().hex[:12]
             set_task(tid, state="queued", stage="排队中", progress=0, kind="image")
@@ -3053,6 +3056,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             video_url = body.get("video_url")
             audio_url = body.get("audio_url")
             mp4_url = body.get("mp4_url")
+            for _u in (video_url, audio_url, mp4_url):
+                if _u and not _url_allowed(_u):
+                    return self._json(
+                        {"error": "只接受公开的链接，内网地址不能下载"}, 400)
             via = body.get("via") or "site"
             kind = body.get("kind") or "video"
             if kind not in ("video", "mp3"):
