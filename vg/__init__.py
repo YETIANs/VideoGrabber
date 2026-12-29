@@ -1,0 +1,1 @@
+"""VideoGrabber core package."""

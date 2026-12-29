@@ -12,6 +12,8 @@
     --card2:#f2f2f4; --radius:14px;
   }
   *{box-sizing:border-box}
+  /* 防止 .btn{display:inline-flex} 覆盖浏览器默认的 [hidden] 隐藏 / Keep [hidden] authoritative */
+  [hidden]{display:none !important}
   html,body{margin:0;padding:0}
   .hrow{display:flex;align-items:center;justify-content:space-between}
   .themebtn{
@@ -20,12 +22,38 @@
     line-height:1;font-family:inherit
   }
   .themebtn:hover{border-color:var(--line-strong);color:var(--text)}
+  html.dark{color-scheme:dark}
   body.dark{
+    color-scheme:dark;
     --bg:#0d1017; --card:#171c28; --line:#2b3345; --line-strong:#3f4a61;
     --text:#eef2fa; --muted:#a7b0c4; --faint:#707a90;
     --accent:#5b9dff; --on-accent:#0a0e15; --ok:#3ddc97; --err:#ff6b6b;
     --card2:#1f2533;
   }
+  body.dark .btn.ghost:hover:not(:disabled){background:#2d364a;color:var(--text)}
+  body.dark #msg.err{background:#2d1619;border-color:#5c252b;color:#ff8a8a}
+  body.dark #msg.info{background:var(--card2);border-color:var(--line);color:var(--muted)}
+  body.dark .chip{background:var(--card2);color:var(--muted);border-color:var(--line)}
+  body.dark .chip:hover{background:#283044;color:var(--text);border-color:var(--line-strong)}
+  body.dark .chip.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+  body.dark .stream, body.dark .namerow, body.dark .task,
+  body.dark .files li, body.dark .pathrow, body.dark .ckrow,
+  body.dark .ckhint, body.dark .vaultrow, body.dark .giftarget,
+  body.dark .upcache, body.dark .gifresult, body.dark .browbox{
+    border-color:var(--line)
+  }
+  body.dark .upfiles li, body.dark .uphead span:first-child,
+  body.dark .vaultlabel, body.dark .ckway, body.dark .ckguide ol,
+  body.dark .gifsw{color:#c9d2e4}
+  body.dark .upfiles .ud:hover{background:#3a1d21;color:#ff8a8a}
+  body.dark .ckguide, body.dark .vtitle, body.dark .badge,
+  body.dark .bar, body.dark code, body.dark .ckguide code{
+    background:var(--card2);border-color:var(--line);color:var(--text)
+  }
+  body.dark .badge.hot{background:var(--accent);color:var(--on-accent)}
+  body.dark .ckwarn{color:#f0b265}
+  body.dark .ckguide a{color:#7eb4ff;border-bottom-color:#3a5680}
+  body.dark .gifquick button:hover{border-color:var(--accent);color:var(--text)}
   body.dark .pitem, body.dark .pitem:hover{background:var(--card2);color:var(--muted)}
   body.dark .pitem.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
   body.dark .drop{background:var(--card2)}
@@ -78,8 +106,9 @@
   }
   #url::placeholder{color:var(--faint)}
   .btn{
+    display:inline-flex;align-items:center;justify-content:center;
     border:0;border-radius:10px;font-family:inherit;font-size:14px;font-weight:500;
-    cursor:pointer;padding:0 18px;height:42px;transition:.15s;white-space:nowrap
+    cursor:pointer;padding:0 18px;height:42px;transition:.15s;white-space:nowrap;flex:none
   }
   .btn.primary{background:var(--accent);color:var(--on-accent)}
   .btn.primary:hover:not(:disabled){filter:brightness(1.12)}
@@ -154,14 +183,14 @@
     border-top:1px solid #f0f0f2
   }
   .plabel{font-size:12.5px;color:var(--muted);flex:none}
-  #outpath{
+  #outpath, #datadir{
     flex:1;border:1px solid transparent;background:#f7f7f9;border-radius:8px;
     padding:7px 10px;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;
     color:var(--text);outline:0;min-width:0
   }
-  #outpath:hover{border-color:var(--line)}
-  #outpath:focus{border-color:var(--line-strong);background:#fff}
-  #pickdir{height:30px;padding:0 12px;font-size:12.5px}
+  #outpath:hover, #datadir:hover{border-color:var(--line)}
+  #outpath:focus, #datadir:focus{border-color:var(--line-strong);background:#fff}
+  #pickdir, #pickdatadir{height:30px;padding:0 12px;font-size:12.5px}
 
   .cardhead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
   .cardhead h2{margin:0}
@@ -215,13 +244,13 @@
     margin-top:10px;padding-top:10px;border-top:1px solid #f0f0f2
   }
   .vaultlabel{font-size:12px;color:#4a4a54}
-  .vaultrow input[type=password]{
+  .vaultrow input[type=password], .vaultrow input[type=text]{
     flex:1;min-width:180px;height:32px;padding:0 10px;font-size:12px;
     border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--text);
     font-family:inherit;outline:none
   }
-  .vaultrow input[type=password]:focus{border-color:var(--line-strong)}
-  body.dark .vaultrow input[type=password]{background:var(--card2);color:var(--text)}
+  .vaultrow input[type=password]:focus, .vaultrow input[type=text]:focus{border-color:var(--line-strong)}
+  body.dark .vaultrow input[type=password], body.dark .vaultrow input[type=text]{background:var(--card2);color:var(--text)}
   .datanote{font-size:11.5px;color:var(--faint);margin:-2px 0 8px 62px}
   body.dark .datanote{color:#8a93a8}
   /* 暗色下白底输入框统一改暗（#name/#outpath/#datadir 等漏覆盖的地方） */
@@ -413,6 +442,13 @@
       <button class="btn ghost sm" id="vaultexport">导出</button>
       <label class="btn ghost sm" for="vaultfile">从备份恢复</label>
       <input type="file" id="vaultfile" accept=".txt,.vgc,text/plain" hidden>
+    </div>
+    <div class="vaultrow">
+      <span class="vaultlabel">扩展口令</span>
+      <input id="exttoken" type="password" readonly autocomplete="off"
+             placeholder="读取中…">
+      <button class="btn ghost sm" id="exttokencopy">复制</button>
+      <button class="btn ghost sm" id="exttokenrot">重置</button>
     </div>
     <p class="ckhint" id="ckhint"></p>
     <input type="file" id="ckfile" accept=".txt,text/plain" hidden>
@@ -724,6 +760,18 @@
     </div>
     <div class="datanote">cookie 只存在这里，不跟着程序走。换目录会把现有 cookie 和配置复制过去。</div>
     <div class="chips" id="chips"></div>
+    <div class="browbox">
+      <div class="browhead">提取通道（可选）</div>
+      <div class="chips" id="chpills" style="margin-top:4px"></div>
+      <div class="vaultrow" style="margin-top:10px;border-top:0;padding-top:0">
+        <span class="vaultlabel">cobalt</span>
+        <input id="cobalturl" type="text" autocomplete="off" spellcheck="false"
+               placeholder="自建实例地址（例：http://127.0.0.1:9000）">
+        <input id="cobaltkey" type="password" autocomplete="off"
+               placeholder="Api-Key（可选）" style="max-width:150px">
+        <button class="btn ghost sm" id="cobaltsave">保存</button>
+      </div>
+    </div>
 
     <div class="upcache">
       <div class="uphead">
@@ -773,8 +821,10 @@ async function loadEnv(){
     if(d.upload_max_gb){
       UPLOAD_MAX_BYTES = d.upload_max_gb * 1024 * 1024 * 1024;
       const el = $("#maxup");
-      if(el) el.textContent = d.upload_max_gb;
+      // 和 updateDropHint() 统一取整，避免 31.9 GB 与 32 GB 来回跳 / Keep GB rounding consistent
+      if(el) el.textContent = Math.round(d.upload_max_gb) || d.upload_max_gb;
     }
+    if(d.channels) renderChannels(d.channels);
     if(!d.ffmpeg) $("#hint").textContent = "未检测到 ffmpeg · 只能下载单文件版画质";
   }catch(e){}
 
@@ -784,12 +834,25 @@ async function loadEnv(){
     const list = tr.tasks || [];
     if(list.length){
       const t = list[list.length - 1];
-      if(t.kind === "gif"){
+      // 按 op 字段精准恢复，避免下载/裁剪任务误弹压缩面板 / Match op field
+      if(t.op === "gif"){
         $("#gifopts").hidden = false;
         pollGif(t.id);
-      }else if(t.kind === "video"){
+      }else if(t.op === "compress"){
         $("#cmpopts").hidden = false;
         pollCmp(t.id);
+      }else if(t.op === "trim"){
+        $("#trimopts").hidden = false;
+        pollJob(t.id, UI_TRIM);
+      }else if(t.op === "audio"){
+        $("#audioopts").hidden = false;
+        pollJob(t.id, UI_AUDIO);
+      }else if(t.op === "convert"){
+        $("#convopts").hidden = false;
+        pollJob(t.id, UI_CONV);
+      }else if(t.op === "image"){
+        $("#imgopts").hidden = false;
+        pollJob(t.id, UI_IMG);
       }
     }
   }catch(e){}
@@ -814,7 +877,12 @@ async function loadUploads(){
     box.querySelectorAll("li").forEach(li => {
       li.querySelector(".ud").onclick = async () => {
         li.style.opacity = ".4";
-        try{ await api("/api/uploads/delete", {names: [li.dataset.n]}); }catch(e){}
+        try{
+          await api("/api/uploads/delete", {names: [li.dataset.n]});
+          if(typeof gifFile !== "undefined" && gifFile === li.dataset.n && typeof resetLocalSelection === "function"){
+            resetLocalSelection();
+          }
+        }catch(e){}
         loadUploads();
       };
     });
@@ -823,7 +891,10 @@ async function loadUploads(){
 
 $("#upclear").onclick = async () => {
   if(!confirm("删除全部上传缓存？\n\n这里只是上传产生的副本，你电脑里的原片不受影响。")) return;
-  try{ await api("/api/uploads/delete", {all: true}); }catch(e){}
+  try{
+    await api("/api/uploads/delete", {all: true});
+    if(typeof resetLocalSelection === "function") resetLocalSelection();
+  }catch(e){}
   loadUploads();
 };
 
@@ -946,9 +1017,19 @@ function renderStreams(d){
   const box = $("#streams");
   const rows = [];
   const viaYtdlp = d.via === "ytdlp";
+  const viaCli = d.via === "bbdown";
 
   if(d.videos && d.videos.length){
-    if(viaYtdlp){
+    if(viaCli){
+      d.videos.forEach((v, i) => {
+        rows.push({
+          badge: v.label, hot: i === 0,
+          title: "BBDown",
+          desc: "B站专用通道",
+          payload: {via: d.via, url: d.url, kind: "video"}
+        });
+      });
+    } else if(viaYtdlp){
       d.videos.forEach((v, i) => {
         rows.push({
           badge: v.label, hot: i === 0,
@@ -988,14 +1069,15 @@ function renderStreams(d){
 
   if(d.audios && d.audios.length){
     const a = d.audios[0];
-    const audioOnly = viaYtdlp && !(d.videos && d.videos.length);
+    const audioOnly = (viaYtdlp || viaCli) && !(d.videos && d.videos.length);
+    const cliOrYt = viaYtdlp || viaCli;
     rows.push({
       badge: audioOnly ? (a.label === "音频" ? "MP3" : a.label) : "MP3",
       hot: !rows.length,
       title: audioOnly ? "音频" : "只要音频",
-      desc: viaYtdlp ? "下载后存为 mp3" : `提取 ${a.label} 音轨并转成 mp3`,
-      payload: viaYtdlp
-        ? {via: "ytdlp", url: d.url, kind: "mp3"}
+      desc: cliOrYt ? "下载后存为 mp3" : `提取 ${a.label} 音轨并转成 mp3`,
+      payload: cliOrYt
+        ? {via: d.via, url: d.url, kind: "mp3"}
         : {audio_url: a.url,
            mp4_url: (d.mp4s && d.mp4s[0]) ? d.mp4s[0].url : null, kind: "mp3"}
     });
@@ -1031,7 +1113,7 @@ function addTask(id, name, ext){
   div.className = "task";
   div.innerHTML = `
     <div class="tgrow">
-      <div class="tname">${esc(name)}${ext || ".mp4"}</div>
+      <div class="tname">${esc(name)}${esc(ext || ".mp4")}</div>
       <div class="tstage" data-stage>排队中</div>
       <div class="bar" data-bar><i></i></div>
     </div>
@@ -1084,7 +1166,7 @@ loadBrowsers();
 loadPlatforms();
 
 // ---------- 本地视频转 GIF ----------
-let gifFile = null, gifTimer = null;
+let gifFile = null;
 
 let activeMode = "gif";
 document.querySelectorAll(".tab").forEach(t => {
@@ -1137,19 +1219,20 @@ $("#cmpgo").onclick = async () => {
 };
 
 function pollCmp(id){
-  if(gifTimer) clearInterval(gifTimer);
+  if(JOB_TIMERS.cmp) clearInterval(JOB_TIMERS.cmp);
   $("#cmpcancel").hidden = false;
   $("#cmpcancel").onclick = async () => {
     try{ await api("/api/cancel", {id}); }catch(e){}
+    if(JOB_TIMERS.cmp){ clearInterval(JOB_TIMERS.cmp); JOB_TIMERS.cmp = null; }
     $("#cmpcancel").hidden = true;
     $("#cmpprog").textContent = "已取消";
   };
-  gifTimer = setInterval(async () => {
+  JOB_TIMERS.cmp = setInterval(async () => {
     try{
       const t = await (await fetch("/api/task?id=" + id)).json();
       $("#cmpprog").textContent = (t.stage || "") + " " + (t.progress || 0) + "%";
       if(t.state === "done"){
-        clearInterval(gifTimer); gifTimer = null;
+        clearInterval(JOB_TIMERS.cmp); JOB_TIMERS.cmp = null;
         $("#cmpcancel").hidden = true;
         $("#cmpprog").textContent = "完成";
         const url = "/file?n=" + encodeURIComponent(t.file);
@@ -1159,7 +1242,7 @@ function pollCmp(id){
         $("#cmpresult").hidden = false;
         loadFiles();
       }else if(t.state === "error"){
-        clearInterval(gifTimer); gifTimer = null;
+        clearInterval(JOB_TIMERS.cmp); JOB_TIMERS.cmp = null;
         $("#cmpcancel").hidden = true;
         $("#cmpprog").textContent = "失败";
         showMsg(t.stage || "压缩失败", "err");
@@ -1193,12 +1276,13 @@ async function handleGifFile(file){
   }
   const fd = new FormData();
   fd.append("file", file, file.name);
+  const LOCAL_GO_BTNS = ["#gifgo","#cmpgo","#trimgo","#audiogo","#convgo","#imggo"];
+  const setGoDisabled = (flag) => LOCAL_GO_BTNS.forEach(id => { const el = $(id); if(el) el.disabled = flag; });
   showOpts();
   $("#gifresult").hidden = true;
   $("#cmpresult").hidden = true;
   $("#gifreset").hidden = true;
-  $("#gifgo").disabled = true;
-  $("#cmpgo").disabled = true;
+  setGoDisabled(true);
   $("#gifinfo").textContent = "上传中：" + file.name + "（" + fmtSize(file.size) + "）";
   $("#cmpinfo").textContent = "上传中：" + file.name + "（" + fmtSize(file.size) + "）";
   try{
@@ -1239,11 +1323,6 @@ async function handleGifFile(file){
         });
         showOpts();
         $("#gifreset").hidden = false;
-        $("#gifgo").disabled = false;
-        $("#cmpgo").disabled = false;
-        $("#trimgo").disabled = false;
-        $("#audiogo").disabled = false;
-        $("#convgo").disabled = false;
         loadUploads();
         resolve();
       };
@@ -1253,21 +1332,41 @@ async function handleGifFile(file){
     });
   }catch(e){
     showMsg("上传失败：" + e.message, "err");
-    $("#gifgo").disabled = false;
-    $("#cmpgo").disabled = false;
+  }finally{
+    // 无论成功或失败都恢复全部开始按钮 / Always re-enable all buttons
+    setGoDisabled(false);
   }
 }
 
-$("#gifreset").onclick = () => {
+const JOB_TIMERS = {};
+
+function resetLocalSelection(){
   gifFile = null;
-  if(gifTimer){ clearInterval(gifTimer); gifTimer = null; }
-  $("#gifopts").hidden = true;
-  $("#cmpopts").hidden = true;
-  $("#gifreset").hidden = true;
-  $("#gifprog").textContent = "";
-  $("#cmpprog").textContent = "";
-  $("#giffile").value = "";
-};
+  Object.keys(JOB_TIMERS).forEach(k => {
+    if(JOB_TIMERS[k]){ clearInterval(JOB_TIMERS[k]); JOB_TIMERS[k] = null; }
+  });
+  ["#gifopts","#cmpopts","#trimopts","#audioopts","#convopts","#imgopts"].forEach(id => {
+    const el = $(id); if(el) el.hidden = true;
+  });
+  ["#gifresult","#cmpresult","#trimresult","#audioresult","#convresult","#imgresult",
+   "#gifcancel","#cmpcancel","#trimcancel","#audiocancel","#convcancel","#imgcancel",
+   "#gifreset"].forEach(id => {
+    const el = $(id); if(el) el.hidden = true;
+  });
+  ["#gifprog","#cmpprog","#trimprog","#audioprog","#convprog","#imgprog"].forEach(id => {
+    const el = $(id); if(el) el.textContent = "";
+  });
+  const tv = $("#trimvideo");
+  if(tv){ tv.removeAttribute("src"); try{ tv.load(); }catch(e){} }
+  const iv = $("#imgview");
+  if(iv){ iv.removeAttribute("src"); }
+  const ip = $("#imgprev");
+  if(ip){ ip.hidden = true; }
+  const gf = $("#giffile");
+  if(gf) gf.value = "";
+}
+
+$("#gifreset").onclick = resetLocalSelection;
 
 $("#giflimit").onchange = e => {
   const on = e.target.checked;
@@ -1308,19 +1407,20 @@ $("#gifgo").onclick = async () => {
 };
 
 function pollGif(id){
-  if(gifTimer) clearInterval(gifTimer);
+  if(JOB_TIMERS.gif) clearInterval(JOB_TIMERS.gif);
   $("#gifcancel").hidden = false;
   $("#gifcancel").onclick = async () => {
     try{ await api("/api/cancel", {id}); }catch(e){}
+    if(JOB_TIMERS.gif){ clearInterval(JOB_TIMERS.gif); JOB_TIMERS.gif = null; }
     $("#gifcancel").hidden = true;
     $("#gifprog").textContent = "已取消";
   };
-  gifTimer = setInterval(async () => {
+  JOB_TIMERS.gif = setInterval(async () => {
     try{
       const t = await (await fetch("/api/task?id=" + id)).json();
       $("#gifprog").textContent = (t.stage || "") + " " + (t.progress || 0) + "%";
       if(t.state === "done"){
-        clearInterval(gifTimer); gifTimer = null;
+        clearInterval(JOB_TIMERS.gif); JOB_TIMERS.gif = null;
         $("#gifcancel").hidden = true;
         $("#gifprog").textContent = "完成";
         const url = "/file?n=" + encodeURIComponent(t.file);
@@ -1331,7 +1431,7 @@ function pollGif(id){
         $("#gifresult").hidden = false;
         loadFiles();
       }else if(t.state === "error"){
-        clearInterval(gifTimer); gifTimer = null;
+        clearInterval(JOB_TIMERS.gif); JOB_TIMERS.gif = null;
         $("#gifcancel").hidden = true;
         $("#gifprog").textContent = "失败";
         showMsg(t.stage || "转换失败", "err");
@@ -1457,25 +1557,6 @@ $("#ckstore").onclick = async () => {
     showMsg("打开失败：" + e.message, "err");
   }
 };
-
-$("#ckext") && ($("#ckext").onclick = async () => {
-  try{
-    const d = await api("/api/extension/open", {});
-    if(d.error){ showMsg(d.error, "err"); return; }
-    let copied = false;
-    if(d.path){
-      try{ await navigator.clipboard.writeText(d.path); copied = true; }catch(e){}
-    }
-    showMsg(
-      "已打开扩展管理页：开启右上角「开发者模式」→ 点「加载已解压的扩展程序」→ " +
-      (copied ? "在地址栏粘贴路径（已复制）" : "选择 " + d.path),
-      "info");
-  }catch(e){
-    showMsg("打开失败：" + e.message, "err");
-  }
-});
-
-$("#ckauto") && ($("#ckauto").onclick = () => doAuto(null, $("#ckauto")));
 
 async function loadBrowsers(){
   try{
@@ -1629,19 +1710,21 @@ async function runJob(path, payload, ui){
 }
 
 function pollJob(id, ui){
-  if(gifTimer) clearInterval(gifTimer);
+  const key = ui.cancel || ui.btn;
+  if(JOB_TIMERS[key]) clearInterval(JOB_TIMERS[key]);
   $(ui.cancel).hidden = false;
   $(ui.cancel).onclick = async () => {
     try{ await api("/api/cancel", {id}); }catch(e){}
+    if(JOB_TIMERS[key]){ clearInterval(JOB_TIMERS[key]); JOB_TIMERS[key] = null; }
     $(ui.cancel).hidden = true;
     $(ui.prog).textContent = "已取消";
   };
-  gifTimer = setInterval(async () => {
+  JOB_TIMERS[key] = setInterval(async () => {
     try{
       const t = await (await fetch("/api/task?id=" + id)).json();
       $(ui.prog).textContent = (t.stage || "") + " " + (t.progress || 0) + "%";
       if(t.state === "done"){
-        clearInterval(gifTimer); gifTimer = null;
+        clearInterval(JOB_TIMERS[key]); JOB_TIMERS[key] = null;
         $(ui.cancel).hidden = true;
         $(ui.prog).textContent = "完成";
         const url = "/file?n=" + encodeURIComponent(t.file);
@@ -1651,7 +1734,7 @@ function pollJob(id, ui){
         $(ui.result).hidden = false;
         loadFiles(); loadUploads();
       }else if(t.state === "error"){
-        clearInterval(gifTimer); gifTimer = null;
+        clearInterval(JOB_TIMERS[key]); JOB_TIMERS[key] = null;
         $(ui.cancel).hidden = true;
         $(ui.prog).textContent = "失败";
         showMsg(t.stage || "处理失败", "err");
@@ -1746,6 +1829,8 @@ document.addEventListener("drop", e => {
   const KEY = "vg-theme";
   const btn = $("#theme");
   function apply(dark){
+    // 同步给 html，避免页面最外层滚动条停留在浅色 / Sync dark class to html for root scrollbar
+    document.documentElement.classList.toggle("dark", dark);
     document.body.classList.toggle("dark", dark);
     if(btn) btn.textContent = dark ? "☀" : "☾";
   }
@@ -1837,7 +1922,8 @@ $("#vaultfile").onchange = async e => {
 // ---------- 数据目录（cookie 放哪）----------
 async function loadDataDir(){
   try{
-    const d = await api("/api/datadir");
+    // 读取数据目录要走 GET，误用 api() 会发空 POST 触发 400 / Must use GET instead of POST
+    const d = await (await fetch("/api/datadir")).json();
     if($("#datadir")) $("#datadir").value = d.dir || "";
     if(d.portable && $("#datadir")) $("#datadir").readOnly = true;
   }catch(e){}
@@ -1881,6 +1967,83 @@ $("#datadir").addEventListener("keydown", async e => {
 });
 
 loadDataDir();
+
+// ---------- 扩展配对口令 ----------
+async function loadExtToken(){
+  try{
+    const d = await (await fetch("/api/extension")).json();
+    if($("#exttoken") && d.token) $("#exttoken").value = d.token;
+  }catch(e){}
+}
+
+$("#exttokencopy") && ($("#exttokencopy").onclick = async () => {
+  const val = ($("#exttoken").value || "").trim();
+  if(!val){ showMsg("还没拿到口令，刷新一下页面试试", "err"); return; }
+  try{
+    await navigator.clipboard.writeText(val);
+    showMsg("已复制扩展口令，打开浏览器扩展粘进去就行（只需要粘一次）", "info");
+  }catch(e){
+    showMsg("复制失败，手动选中复制吧", "err");
+  }
+});
+
+$("#exttokenrot") && ($("#exttokenrot").onclick = async () => {
+  if(!confirm("重置后，旧口令立刻失效，需要在浏览器扩展里重新粘贴新口令。确定重置吗？")) return;
+  try{
+    const d = await api("/api/extension/token/rotate", {});
+    if(d.ok && d.token){
+      $("#exttoken").value = d.token;
+      try{ await navigator.clipboard.writeText(d.token); }catch(e){}
+      showMsg("已重置并复制新口令，去浏览器扩展里重新粘贴一次", "info");
+    }else{
+      showMsg(d.error || "重置失败", "err");
+    }
+  }catch(e){
+    showMsg("重置失败：" + e.message, "err");
+  }
+});
+
+loadExtToken();
+
+// ---------- 提取通道状态与 cobalt 配置 ----------
+function renderChannels(ch){
+  const box = $("#chpills");
+  if(box){
+    const items = [
+      ["解析站", ch.site],
+      ["yt-dlp", ch.ytdlp],
+      ["BBDown", ch.bbdown],
+      ["cobalt", ch.cobalt],
+    ];
+    box.textContent = "";
+    items.forEach(([name, ok]) => {
+      const sp = document.createElement("span");
+      sp.className = "chip" + (ok ? " on" : "");
+      sp.textContent = name + (ok ? " · 已就绪" : " · 未安装/未配");
+      sp.style.cursor = "default";
+      box.appendChild(sp);
+    });
+  }
+  const u = $("#cobalturl"), k = $("#cobaltkey");
+  if(u) u.value = ch.cobalt_url || "";
+  if(k) k.placeholder = ch.cobalt_has_key ? "已保存（留空保留）" : "Api-Key（可选）";
+}
+
+$("#cobaltsave") && ($("#cobaltsave").onclick = async () => {
+  const url = ($("#cobalturl").value || "").trim();
+  const key = ($("#cobaltkey").value || "").trim();
+  try{
+    const d = await api("/api/channels/cobalt", {
+      url, api_key: key, keep_key: Boolean(url && !key)
+    });
+    if(d.error){ showMsg(d.error, "err"); return; }
+    if(d.channels) renderChannels(d.channels);
+    $("#cobaltkey").value = "";
+    showMsg(url ? "已保存 cobalt 实例地址" : "已清空 cobalt 配置", "info");
+  }catch(e){
+    showMsg("保存失败：" + e.message, "err");
+  }
+});
 
 </script>
 </body>

@@ -77,10 +77,17 @@ def main():
         print(r.stdout.strip()[:500], "\n")
 
     # 2. 打 exe
-    run([PY, "-m", "PyInstaller", "--onefile", "--name", "VideoGrabber",
-         "--add-data", "index.html;.", "--add-data", "extension;extension",
-         "--add-binary", r"E:\ffmpeg\bin\ffmpeg.exe;.", "--collect-all", "yt_dlp",
-         "--noconfirm", "server.py"])
+    cmd = [PY, "-m", "PyInstaller", "--onefile", "--name", "VideoGrabber",
+           "--add-data", "index.html;.", "--add-data", "extension;extension",
+           "--add-binary", r"E:\ffmpeg\bin\ffmpeg.exe;.", "--collect-all", "yt_dlp",
+           "--collect-submodules", "vg",
+           "--noconfirm", "server.py"]
+    bbdown_exe = os.path.join(ROOT, "bin", "BBDown.exe")
+    if os.path.isfile(bbdown_exe):
+        cmd[cmd.index("--noconfirm"):cmd.index("--noconfirm")] = [
+            "--add-binary", f"{bbdown_exe};."
+        ]
+    run(cmd)
     print("✓ exe 打包完成")
 
     # 3. 编译安装包

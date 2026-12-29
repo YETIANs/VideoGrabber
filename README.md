@@ -20,10 +20,24 @@
 
 | 类别 | 平台 |
 |---|---|
-| 实测可用 | B站、YouTube、网易云音乐 |
-| 国内 | 抖音、小红书、快手、微博、优酷、爱奇艺、腾讯视频、知乎 |
-| 海外 | TikTok、Instagram、Facebook、Reddit、Twitch、Vimeo、SoundCloud、Bandcamp 等 |
-| 需登录 | X、QQ音乐、Vimeo、B站高清 |
+| 内置快捷入口 | B站、YouTube、抖音、微博、快手、X、Instagram |
+| 其他海外站点 | 由 yt-dlp 覆盖（Facebook、Reddit、Twitch、Vimeo、SoundCloud、Bandcamp 等） |
+| 需登录 | X、部分 Instagram / 抖音内容、B站高清 |
+
+## 提取通道
+
+- **解析站通道**：国内平台默认主力
+- **yt-dlp 通道**：海外平台主力（自动归一化 `twitter.com` → `x.com`）
+- **BBDown 通道**：B站高画质兜底（已放在 `bin\BBDown.exe`，安装包自动带上）
+- **cobalt 通道**：可选自建实例兜底（可在页面「提取通道 → cobalt」配置地址与 Api-Key）
+
+## 本地处理工具
+
+- 转 GIF（支持手动宽高或按目标体积迭代压缩）
+- 视频压缩（按 CRF 或目标体积反算码率）
+- 裁剪、抽音频（支持纯音频转码）、转格式（MP4/WebM/MOV/MKV）
+- 图片转格式（Pillow：JPG/PNG/WebP/AVIF/BMP/TIFF）
+- Cookie 加密备份 / 恢复（PBKDF2-HMAC-SHA256 + AES-256-GCM）
 
 ## 快速开始
 
@@ -40,29 +54,38 @@ Windows 上直接双击 `启动.bat`。
 ## 目录结构
 
 ```
-server.py          后端：HTTP 路由、双通道解析、下载与合并、GIF 转换
-index.html         前端：单页界面
-extension/         浏览器扩展（同步登录状态）
+server.py          入口、HTTP 路由、Cookie/CDP、通道调度与本地任务
+vg/
+  constants.py     平台清单、预设表与静态常量
+  security.py      加密备份、SSRF/DNS/重定向防护与安全文件名
+  helpers.py       URL 归一化、Cookie 合并、分类与错误说明
+  tasks.py         任务状态、并发锁、取消标志与 ffmpeg 进度运行器
+index.html         前端单页界面（含暗色模式）
+extension/         浏览器扩展 v1.1.0（需在本地页面复制扩展口令配对）
+bin/BBDown.exe     B站 BBDown 命令行工具
+tests/             回归测试（python tests/test_v162_fixes.py）
+release.py         一键打包与发版脚本
 installer.iss      Inno Setup 打包脚本
 启动.bat           Windows 启动脚本
 ```
 
-运行时会在程序目录（或 `%LOCALAPPDATA%\VideoGrabber`）生成：
+运行时会在 `%LOCALAPPDATA%\VideoGrabber`（或自订数据目录）生成：
 
 ```
-config.json    保存路径配置
+config.json    保存目录与 cobalt 通道配置
 cookies.txt    登录凭证（敏感，已在 .gitignore 中排除）
-downloads/     下载的视频
+ext_token.txt  浏览器扩展配对口令（敏感，已在 .gitignore 中排除）
+downloads/     默认下载目录
 ```
 
 ## 安全设计
 
 - 只绑 `127.0.0.1`，局域网访问不到
-- 所有写操作校验 `Origin`，挡跨站请求（CSRF）
-- 只接受公开的 `http/https` 链接，内网地址一律拒绝（防 SSRF）
-- 文件读取用 `basename` 白名单，防路径穿越
-- cookie 字段过滤 `\t \r \n`，防格式注入
-- 临时文件放 `.parts/` 子目录，完成后才移到正式位置
+- 校验 `Host` / `Origin` / `Referer` 防 CSRF 与 DNS Rebinding；扩展来源仅放行 `POST /api/cookies/raw` 且必须带匹配的 `X-VG-Token` 配对口令
+- 只接受公开 `http/https` 链接，校验全部 DNS `A`/`AAAA` 解析结果与每一跳重定向，挡内网与 SSRF
+- 文件读取和删除使用 `basename` 白名单防路径穿越，预览接口附带 `X-Content-Type-Options: nosniff`
+- Cookie 写入与配对口令更新全部加锁并采用临时文件 + `os.replace` 原子替换
+- 临时文件放 `.parts/` 子目录，失败或取消自动清理半成品
 
 ## 打包
 

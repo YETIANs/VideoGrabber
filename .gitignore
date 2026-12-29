@@ -1,5 +1,6 @@
 # ===== 敏感文件，绝对不要提交 =====
 cookies.txt
+ext_token.txt
 *.pem
 *.key
 config.json

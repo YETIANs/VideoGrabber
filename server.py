@@ -8,22 +8,43 @@ server.py — 本地视频提取服务
 零第三方依赖（标准库 + 本机 ffmpeg）。
 """
 import hashlib
+import hmac
 import http.server
 import ipaddress
 import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+from vg.constants import (
+    PORT, UA, NEED_COOKIE_HOSTS, VAULT_MAGIC, VAULT_ITER, VAULT_SALT, VAULT_IV, VAULT_KEY_LEN,
+    COOKIE_PLATFORMS, PLATFORMS, EXT_STORE_CHROME, EXT_STORE_EDGE, EXT_STORE_SEARCH, CDP_PORT, LOGIN_COOKIE, BROWSER_EXES,
+    OUTPUT_FILE_EXTS, DOMESTIC_HOSTS, _TITLE_CACHE_MAX, _HTTP_TEXT_MAX_BYTES, API_BASE, SALT_INNER, SALT_OUTER, QN_LABEL,
+    _URL_RE, _BARE_RE, SHORT_HOSTS, IMG_LINK_EXTS, VIDEO_EXTS, AUDIO_EXTS, ALL_UPLOAD_EXTS, MIN_KBPS_BY_HEIGHT,
+    AUDIO_CODEC, CONVERT_PRESET, IMG_TARGETS, IMG_EXTS, IMG_ALIAS, SITE_FIRST,
+)
+from vg.security import (
+    vault_key, vault_encrypt, vault_decrypt, _ip_is_internal, _is_internal_host, _url_allowed, _SafeRedirectHandler, _SAFE_OPENER, unique_base, safe_name, safe_upload_name, _is_image_bytes,
+)
+from vg.helpers import (
+    _clean_field, _chrome_cookies_to_netscape, _valid_cookie_text, _merge_cookie_text, _cookies_to_netscape, make_sign, enc, _normalize_url, extract_url, split_images, classify, cdn_headers, _explain_error, _min_video_kbps, _pick_newest_media, _label_num, _pick_better, suggest_name,
+)
+from vg.tasks import (
+    TASKS, LOCK, AUTO_LOCK, COOKIE_LOCK, PROC_LOCK, TASK_SEM, DL_SEM, PROCS, CANCELLED, _TaskCancelled, set_task, _reg_proc, _pop_proc, _is_cancelled, _consume_cancelled, _kill_task, _cleanup_partial, _clean_parts, _fail, _run_ffmpeg_with_progress,
+)
 
 # PyInstaller 打包后：资源在临时解包目录，用户数据要留在 exe 旁边
 FROZEN = getattr(sys, "frozen", False)
@@ -98,23 +119,50 @@ def _resolve_data_dir():
 DATA_DIR = _resolve_data_dir()
 DEFAULT_OUT = os.path.join(DATA_DIR, "downloads")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
-PORT = 8765
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 
 # ============================================================ yt-dlp 通道
 # 这些站点强制登录，未登录拿不到媒体地址
-NEED_COOKIE_HOSTS = ("twitter.com", "x.com", "vimeo.com", "instagram.com",
-                     "facebook.com", "fb.watch", "tiktok.com", "twitch.tv",
-                     "y.qq.com",        # QQ 音乐未登录取不到播放地址
-                     "bilibili.com")   # B 站登录后能拿 1080P
 COOKIE_FILE = os.path.join(DATA_DIR, "cookies.txt")
+EXT_TOKEN_FILE = os.path.join(DATA_DIR, "ext_token.txt")
+
+
+def _write_ext_token_atomic(token):
+    """原子写入扩展配对口令 / Atomic write for pairing token file."""
+    d = os.path.dirname(EXT_TOKEN_FILE) or DATA_DIR
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".exttok_", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(token)
+        os.replace(tmp, EXT_TOKEN_FILE)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _load_or_create_ext_token(rotate=False):
+    """读取或轮换本地扩展配对口令 / Load or rotate extension pairing token."""
+    with LOCK:
+        if not rotate and os.path.isfile(EXT_TOKEN_FILE):
+            try:
+                with open(EXT_TOKEN_FILE, encoding="utf-8", errors="replace") as f:
+                    tok = f.read().strip()
+                if len(tok) >= 32:
+                    return tok
+            except OSError:
+                pass
+        tok = secrets.token_hex(32)
+        _write_ext_token_atomic(tok)
+        return tok
 
 
 def set_data_dir(new_path):
     """改数据目录：写指针文件 + 重算派生路径 + 把现有 cookie/配置迁过去。"""
-    global DATA_DIR, DEFAULT_OUT, CONFIG_PATH, COOKIE_FILE, BROWSER_PROFILE
+    global DATA_DIR, DEFAULT_OUT, CONFIG_PATH, COOKIE_FILE, EXT_TOKEN_FILE, BROWSER_PROFILE
     new_path = os.path.normpath(os.path.expandvars(os.path.expanduser(new_path)))
     if not os.path.isabs(new_path):
         raise ValueError("要填绝对路径")
@@ -128,7 +176,7 @@ def set_data_dir(new_path):
     # 迁移已有数据（复制，不删原文件，留后路）
     moved = []
     old_dir = DATA_DIR
-    for nm in ("cookies.txt", "config.json"):
+    for nm in ("cookies.txt", "config.json", "ext_token.txt"):
         src = os.path.join(old_dir, nm)
         dst = os.path.join(new_path, nm)
         if os.path.isfile(src) and not os.path.isfile(dst):
@@ -144,92 +192,12 @@ def set_data_dir(new_path):
     DEFAULT_OUT = os.path.join(DATA_DIR, "downloads")
     CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
     COOKIE_FILE = os.path.join(DATA_DIR, "cookies.txt")
+    EXT_TOKEN_FILE = os.path.join(DATA_DIR, "ext_token.txt")
     BROWSER_PROFILE = os.path.join(DATA_DIR, "browser-profile")
     return moved
 
 
-
-
-
-import base64
-import hashlib
-import os
-
-
-VAULT_MAGIC = b"VG_COOKIES_V1"
-VAULT_ITER = 210_000
-VAULT_SALT = 16
-VAULT_IV = 12
-VAULT_KEY_LEN = 32
-
-
-def vault_key(password, salt):
-    """口令 → 密钥。PBKDF2-HMAC-SHA256，和云析一样的 210000 轮。"""
-    if not password:
-        raise ValueError("要设一个口令")
-    if len(password) < 8:
-        raise ValueError("口令至少 8 位，短了容易被猜")
-    return hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt, VAULT_ITER, VAULT_KEY_LEN)
-
-
-def vault_encrypt(plain, password):
-    """把明文加密成一段 base64：魔数|盐|IV|密文。"""
-    try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    except ImportError:
-        raise RuntimeError("缺少 cryptography，没法加密，重装一下程序")
-
-    salt = os.urandom(VAULT_SALT)
-    iv = os.urandom(VAULT_IV)
-    key = vault_key(password, salt)
-    ct = AESGCM(key).encrypt(iv, plain.encode("utf-8"), VAULT_MAGIC)
-    return base64.b64encode(VAULT_MAGIC + salt + iv + ct).decode("ascii")
-
-
-def vault_decrypt(data, password):
-    """解密；口令错或文件被改都会在这里被 GCM 的 tag 挡下来。"""
-    try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    except ImportError:
-        raise RuntimeError("缺少 cryptography，没法解密，重装一下程序")
-
-    blob = data.strip()
-    try:
-        raw = base64.b64decode(blob, validate=True)
-    except Exception:
-        raise ValueError("这不是有效的备份内容（不是 base64）")
-
-    if not raw.startswith(VAULT_MAGIC):
-        raise ValueError("这不是本程序导出的加密备份")
-
-    off = len(VAULT_MAGIC)
-    if len(raw) < off + VAULT_SALT + VAULT_IV + 16:
-        raise ValueError("备份文件不完整")
-    salt = raw[off:off + VAULT_SALT]
-    iv = raw[off + VAULT_SALT:off + VAULT_SALT + VAULT_IV]
-    ct = raw[off + VAULT_SALT + VAULT_IV:]
-
-    if not password:
-        raise ValueError("要输入导出口令")
-    key = vault_key(password, salt)
-    try:
-        plain = AESGCM(key).decrypt(iv, ct, VAULT_MAGIC)
-    except Exception:
-        raise ValueError("口令不对，或者备份文件被改过")
-    return plain.decode("utf-8")
-
-
-
-
 # 需要登录的平台清单（key 对应前端展示顺序）
-COOKIE_PLATFORMS = [
-    ("bilibili", "B站", ("bilibili.com",), "登录后可下 1080P（未登录只有 480P）"),
-    ("x", "X / Twitter", ("x.com", "twitter.com"), "强制登录，否则拿不到视频"),
-    ("instagram", "Instagram", ("instagram.com",), "部分内容需要登录"),
-    ("douyin", "抖音", ("douyin.com",), "一般不需要，风控时可试"),
-    ("youtube", "YouTube", ("youtube.com",), "一般不需要"),
-]
 
 
 def _read_cookie_domains():
@@ -266,73 +234,31 @@ def cookie_status():
     }
 
 
-def _clean_field(v):
-    """Netscape 格式用 tab 分隔、换行分行，字段里必须去掉这些，
-    否则可以伪造出额外的 cookie 行。"""
-    return (v or "").replace("\t", "").replace("\r", "").replace("\n", "")
-
-
-def _chrome_cookies_to_netscape(items):
-    """浏览器扩展传来的 cookie 数组 → Netscape 格式。"""
-    lines = ["# Netscape HTTP Cookie File"]
-    for c in items:
-        domain = _clean_field(c.get("domain")).strip()
-        name = _clean_field(c.get("name")).strip()
-        if not domain or not name:
-            continue
-        exp = c.get("expirationDate")
-        try:
-            exp = int(float(exp)) if exp else 9999999999
-        except (TypeError, ValueError):
-            exp = 9999999999
-        lines.append("\t".join([
-            domain,
-            "FALSE" if c.get("hostOnly") else "TRUE",
-            _clean_field(c.get("path")) or "/",
-            "TRUE" if c.get("secure") else "FALSE",
-            str(exp), name, _clean_field(c.get("value")),
-        ]))
-    return "\n".join(lines) + "\n"
-
-
-def _valid_cookie_text(text):
-    if "Netscape HTTP Cookie File" in text[:200]:
-        return True
-    for line in text.splitlines():
-        if line.strip() and not line.startswith("#") and line.count("\t") >= 6:
-            return True
-    return False
-
-
 # ---------- 平台快捷入口 ----------
-PLATFORMS = [
-    ("bilibili", "B站", "https://www.bilibili.com", ("bilibili.com", "b23.tv")),
-    ("youtube", "YouTube", "https://www.youtube.com", ("youtube.com", "youtu.be")),
-    ("douyin", "抖音", "https://www.douyin.com", ("douyin.com",)),
-    ("xiaohongshu", "小红书", "https://www.xiaohongshu.com", ("xiaohongshu.com", "xhslink.com")),
-    ("weibo", "微博", "https://weibo.com", ("weibo.com", "weibo.cn")),
-    ("kuaishou", "快手", "https://www.kuaishou.com", ("kuaishou.com",)),
-    ("x", "X", "https://x.com", ("x.com", "twitter.com")),
-    ("tiktok", "TikTok", "https://www.tiktok.com", ("tiktok.com",)),
-    ("instagram", "Instagram", "https://www.instagram.com", ("instagram.com",)),
-]
 
 
 # 浏览器商店里的现成导出插件（一键安装，不需要开发者模式）
-EXT_STORE_CHROME = ("https://chromewebstore.google.com/detail/"
-                    "get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc")
-EXT_STORE_EDGE = "https://microsoftedge.microsoft.com/addons/search/cookies.txt"
-EXT_STORE_SEARCH = "https://chromewebstore.google.com/search/cookies.txt"
+
+
+def _ext_ver_tuple(manifest_path):
+    try:
+        with open(manifest_path, encoding="utf-8") as f:
+            ver = str((json.load(f) or {}).get("version") or "0")
+        return tuple(int(x) for x in re.findall(r"\d+", ver)[:3])
+    except Exception:
+        return (0,)
 
 
 def ensure_extension_dir():
-    """把打包在 exe 里的扩展释放到程序目录旁边，返回路径。"""
+    """把打包在 exe 里的扩展释放或升级到数据目录 / Extract or upgrade bundled extension."""
     dst = os.path.join(DATA_DIR, "extension")
-    if os.path.isfile(os.path.join(dst, "manifest.json")):
-        return dst
     src = os.path.join(RES_DIR, "extension")
-    if not os.path.isfile(os.path.join(src, "manifest.json")):
-        return None
+    src_m = os.path.join(src, "manifest.json")
+    dst_m = os.path.join(dst, "manifest.json")
+    if not os.path.isfile(src_m):
+        return dst if os.path.isfile(dst_m) else None
+    if os.path.isfile(dst_m) and _ext_ver_tuple(dst_m) >= _ext_ver_tuple(src_m):
+        return dst
     try:
         os.makedirs(dst, exist_ok=True)
         for fn in ("manifest.json", "popup.html", "popup.js"):
@@ -341,7 +267,7 @@ def ensure_extension_dir():
                 shutil.copy2(s, os.path.join(dst, fn))
         return dst
     except Exception:
-        return None
+        return dst if os.path.isfile(dst_m) else None
 
 
 def open_extension_page():
@@ -404,7 +330,6 @@ def open_in_browser(url):
 # Chrome 137+ 禁止在默认用户目录开调试端口，只能用独立目录。
 # 好处是不碰用户日常浏览器，坏处是首次要在里面登录一次。
 BROWSER_PROFILE = os.path.join(DATA_DIR, "browser-profile")
-CDP_PORT = 9333
 
 
 def _cdp_alive():
@@ -481,20 +406,6 @@ def connected_platforms(cookies=None):
 
 
 # 各平台的登录凭证 cookie 名；没有列出来的平台只能手工判断
-LOGIN_COOKIE = {
-    "bilibili": "SESSDATA",
-    "youtube": "SAPISID",
-    "x": "auth_token",
-    "douyin": "sessionid",
-    "xiaohongshu": "web_session",
-    "weibo": "SUB",
-    "netease": "MUSIC_U",
-    "qqmusic": "qm_keyst",
-    "tiktok": "sessionid",
-    "instagram": "sessionid",
-    "vimeo": "vimeo",
-    "kuaishou": "kuaishou.server.web_st",
-}
 
 
 def save_platform_cookies(key):
@@ -507,23 +418,11 @@ def save_platform_cookies(key):
               if any(d in (c.get("domain") or "").lower() for d in doms)]
     if not subset:
         return 0
-    text = _cookies_to_netscape(subset)
-    old = ""
-    if os.path.isfile(COOKIE_FILE):
-        with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
-            old = f.read()
-    with open(COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
-        f.write(_merge_cookie_text(old, text))
+    _update_cookies(_cookies_to_netscape(subset), merge=True)
     return len(subset)
 
 
 # ---------- 从浏览器自动取 cookie（走 CDP，绕开 v20 加密） ----------
-BROWSER_EXES = {
-    "Chrome": [r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-               r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"],
-    "Edge": [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"],
-}
 
 
 def _find_browser_exe(key):
@@ -591,26 +490,6 @@ def _cdp_get_cookies(port, timeout=20):
             loop.close()
         except Exception:
             pass
-
-
-def _cookies_to_netscape(cookies):
-    lines = ["# Netscape HTTP Cookie File"]
-    for c in cookies:
-        domain = _clean_field(c.get("domain")).strip()
-        name = _clean_field(c.get("name")).strip()
-        if not domain or not name:
-            continue
-        expires = int(c.get("expires") or 0)
-        if expires <= 0:
-            expires = 9999999999
-        lines.append("\t".join([
-            domain,
-            "TRUE" if domain.startswith(".") else "FALSE",
-            _clean_field(c.get("path")) or "/",
-            "TRUE" if c.get("secure") else "FALSE",
-            str(expires), name, _clean_field(c.get("value")),
-        ]))
-    return "\n".join(lines) + "\n"
 
 
 def browser_status():
@@ -701,67 +580,6 @@ def auto_grab_cookies(reopen_url=None, use_headless=False, only=None):
     return None, None, notes
 
 
-def _is_internal_host(host):
-    """内网 / 回环 / 保留地址：不让服务去请求它们（防 SSRF）。"""
-    h = (host or "").lower().strip("[]")
-    if not h:
-        return True
-    if h in ("localhost", "127.0.0.1", "0.0.0.0", "::1", "metadata.google.internal"):
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-    except ValueError:
-        return False
-    return (ip.is_private or ip.is_loopback or ip.is_link_local
-            or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
-
-
-def _url_allowed(url):
-    try:
-        p = urllib.parse.urlparse(url)
-    except Exception:
-        return False
-    if p.scheme not in ("http", "https"):
-        return False
-    return not _is_internal_host(p.hostname)
-
-
-def unique_base(out, name):
-    """同名文件不覆盖，自动加 (2)(3)。"""
-    exts = ("mp4", "mkv", "webm", "mp3", "m4a", "mov", "flv")
-
-    def taken(n):
-        return any(os.path.exists(os.path.join(out, f"{n}.{e}")) for e in exts)
-
-    if not taken(name):
-        return name
-    i = 2
-    while taken(f"{name} ({i})"):
-        i += 1
-    return f"{name} ({i})"
-
-
-def _merge_cookie_text(old, new):
-    """把新导出的 cookie 合并进已有文件，同 (域名,路径,名) 覆盖，其余保留。
-    这样可以一个平台一个平台地导，不用自己拼文件。"""
-    def parse(text):
-        rows = {}
-        for line in (text or "").splitlines():
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            parts = s.split("\t")
-            if len(parts) >= 7:
-                rows[(parts[0], parts[2], parts[5])] = s
-        return rows
-
-    merged = parse(old)
-    merged.update(parse(new))
-    lines = ["# Netscape HTTP Cookie File"]
-    lines += [merged[k] for k in merged]
-    return "\n".join(lines) + "\n"
-
-
 def _need_cookie(url):
     host = (urllib.parse.urlparse(url).netloc or "").lower()
     return any(k in host for k in NEED_COOKIE_HOSTS)
@@ -789,9 +607,6 @@ def _ytdlp_available():
 
 
 # 这些域名直连更快也更稳，绕代理反而容易被判异常
-DOMESTIC_HOSTS = ("163.com", "bilibili", "douyin", "kuaishou", "xiaohongshu",
-                  "kuwo", "qq.com", "kugou", "iqiyi", "youku", "weibo",
-                  "zhihu", "acgvideo", "hdslb", "b23.tv")
 
 
 def ytdlp_probe(url, timeout=45):
@@ -803,7 +618,7 @@ def ytdlp_probe(url, timeout=45):
     def run():
         import yt_dlp
         base = {"quiet": True, "no_warnings": True, "skip_download": True,
-                "noplaylist": True, "socket_timeout": 15, "nocheckcertificate": True}
+                "noplaylist": True, "socket_timeout": 15}
         for extra in _cookie_variants(url):
             opts = dict(base)
             opts.update(extra)
@@ -866,15 +681,26 @@ def ytdlp_options(info):
 
 
 def run_ytdlp_job(tid, url, name, kind, height):
+    with DL_SEM:
+        _run_ytdlp_job(tid, url, name, kind, height)
+
+
+def _run_ytdlp_job(tid, url, name, kind, height):
     out = load_out()
     parts = os.path.join(out, ".parts")
     try:
+        if _consume_cancelled(tid):
+            raise _TaskCancelled()
+        if not _url_allowed(url):
+            raise RuntimeError("只接受公开的链接，内网地址不能下载")
         import yt_dlp
         os.makedirs(out, exist_ok=True)
-        name = unique_base(out, name)
+        name = unique_base(out, name, ".mp3" if kind == "mp3" else ".mp4")
         ff = find_ffmpeg()
 
         def hook(d):
+            if _is_cancelled(tid):
+                raise _TaskCancelled()
             st = d.get("status")
             if st == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -900,7 +726,6 @@ def run_ytdlp_job(tid, url, name, kind, height):
             "progress_hooks": [hook],
             "retries": 5,
             "fragment_retries": 5,
-            "nocheckcertificate": True,
         }
         if ff:
             opts["ffmpeg_location"] = os.path.dirname(ff)
@@ -934,6 +759,8 @@ def run_ytdlp_job(tid, url, name, kind, height):
         err = None
         tries = max(3, len(variants))
         for attempt in range(tries):
+            if _is_cancelled(tid):
+                raise _TaskCancelled()
             o = dict(opts)
             o.update(variants[attempt % len(variants)])
             try:
@@ -941,7 +768,11 @@ def run_ytdlp_job(tid, url, name, kind, height):
                     y.download([url])
                 err = None
                 break
+            except _TaskCancelled:
+                raise
             except Exception as e:
+                if _is_cancelled(tid):
+                    raise _TaskCancelled()
                 err = e
                 msg = str(e)
                 if attempt < tries - 1 and ("403" in msg or "Forbidden" in msg
@@ -962,12 +793,15 @@ def run_ytdlp_job(tid, url, name, kind, height):
                          file=os.path.basename(p))
                 return
         raise RuntimeError("下载结束但没找到输出文件")
+    except _TaskCancelled:
+        set_task(tid, state="error", stage="已取消", progress=100)
     except Exception as e:
         set_task(tid, state="error", stage=str(e)[:200])
     finally:
+        _consume_cancelled(tid)
         # 失败或中断时清掉半成品，别留在磁盘上
         try:
-            if os.path.isdir(parts):
+            if name and os.path.isdir(parts):
                 for fn in os.listdir(parts):
                     if fn.startswith(name + "."):
                         os.remove(os.path.join(parts, fn))
@@ -980,20 +814,25 @@ def run_ytdlp_job(tid, url, name, kind, height):
 _TITLE_CACHE = {}
 
 
-def _http_text(url, referer=None, timeout=8, opener=None):
+def _http_text(url, referer=None, timeout=8, opener=None, max_bytes=_HTTP_TEXT_MAX_BYTES):
+    if not _url_allowed(url):
+        raise ValueError("只接受公开的 http/https 链接，内网地址不能访问")
     h = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"}
     if referer:
         h["Referer"] = referer
     req = urllib.request.Request(url, headers=h)
-    op = opener or urllib.request.build_opener()
-    return op.open(req, timeout=timeout).read().decode("utf-8", "replace")
+    op = opener or _SAFE_OPENER
+    with op.open(req, timeout=timeout) as resp:
+        # 限制读取上限，避免超大响应耗尽内存 / Cap response bytes to avoid OOM
+        return resp.read(max_bytes).decode("utf-8", "replace")
 
 
 def bili_title(bvid):
     """B 站标题：必须先访问首页拿 buvid3 cookie，否则接口返回风控页。"""
     import http.cookiejar
     cj = http.cookiejar.CookieJar()
-    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    op = urllib.request.build_opener(
+        _SafeRedirectHandler(), urllib.request.HTTPCookieProcessor(cj))
     try:
         _http_text("https://www.bilibili.com/", timeout=8, opener=op)
     except Exception:
@@ -1018,10 +857,10 @@ def page_title(url):
     if not m:
         return None
     t = re.sub(r"\s+", " ", m.group(1)).strip()
-    for suf in ("_哔哩哔哩_bilibili", "-抖音", "- 抖音", " - 小红书", "_小红书"):
+    for suf in ("_哔哩哔哩_bilibili", "-抖音", "- 抖音"):
         t = t.replace(suf, "")
     t = t.strip(" -_|·")
-    return t if len(t) >= 3 and not re.fullmatch(r"(抖音|小红书|哔哩哔哩|bilibili)", t) else None
+    return t if len(t) >= 3 and not re.fullmatch(r"(抖音|哔哩哔哩|bilibili)", t) else None
 
 
 def fetch_title(url):
@@ -1038,25 +877,81 @@ def fetch_title(url):
             title = page_title(url)
     except Exception:
         title = None
+    if len(_TITLE_CACHE) >= _TITLE_CACHE_MAX:
+        _TITLE_CACHE.pop(next(iter(_TITLE_CACHE)), None)
     _TITLE_CACHE[key] = title
     return title
 
 
-# ---- 保存目录配置 ----
-def load_out():
+# ---- 配置文件（保存目录 / 可选通道）----
+def _load_config():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
-            p = (json.load(f) or {}).get("out")
-        if p and os.path.isdir(p):
-            return p
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
     except Exception:
-        pass
+        return {}
+
+
+def _save_config(patch):
+    """合并写入 config.json，避免改一项抹掉其它设置 / Merge-write config.json."""
+    with LOCK:
+        cur = _load_config()
+        cur.update(patch)
+        os.makedirs(os.path.dirname(CONFIG_PATH) or DATA_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp",
+                                   dir=os.path.dirname(CONFIG_PATH) or DATA_DIR)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cur, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, CONFIG_PATH)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
+
+def load_out():
+    p = _load_config().get("out")
+    if p and os.path.isdir(p):
+        return p
     return DEFAULT_OUT
 
 
 def save_out(path):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump({"out": path}, f, ensure_ascii=False, indent=2)
+    _save_config({"out": path})
+
+
+def load_cobalt_config():
+    cfg = _load_config()
+    return {
+        "url": (cfg.get("cobalt_url") or "").strip().rstrip("/"),
+        "api_key": (cfg.get("cobalt_key") or "").strip(),
+    }
+
+
+def find_bbdown():
+    """查找 BBDown 可执行文件（B 站可选通道）/ Locate BBDown binary."""
+    for cand in (os.path.join(HERE, "bin", "BBDown.exe"),
+                 os.path.join(RES_DIR, "BBDown.exe"),
+                 os.path.join(HERE, "bin", "BBDown")):
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("BBDown")
+
+
+def _channel_status():
+    cob = load_cobalt_config()
+    return {
+        "site": True,
+        "ytdlp": _ytdlp_available(),
+        "bbdown": bool(find_bbdown()),
+        "cobalt": bool(cob["url"]),
+        "cobalt_url": cob["url"],
+        "cobalt_has_key": bool(cob["api_key"]),
+    }
 
 
 def common_places():
@@ -1123,13 +1018,35 @@ def pick_dir_dialog():
 
 
 # ---- 解析端（逆向得到的签名算法，仅用于取回媒体地址）----
-API_BASE = "https://www.xtdowner.com"
-SALT_INNER = "XAZDZD"
-SALT_OUTER = "XTv2"
 
-TASKS = {}
-LOCK = threading.Lock()
-AUTO_LOCK = threading.Lock()
+
+def _write_cookie_atomic(text):
+    """临时文件 + os.replace 原子写入 / Atomic write to avoid torn cookies.txt."""
+    d = os.path.dirname(COOKIE_FILE) or DATA_DIR
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".cookies_", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, COOKIE_FILE)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _update_cookies(new_text, merge=True):
+    """加锁合并并原子写回 cookies.txt / Locked cookie merge and replace."""
+    with COOKIE_LOCK:
+        if merge and os.path.isfile(COOKIE_FILE):
+            with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
+                old = f.read()
+            payload = _merge_cookie_text(old, new_text)
+        else:
+            payload = new_text
+        _write_cookie_atomic(payload)
 def _memory_gb():
     """返回 (物理内存总量, 可用内存)，单位 GB。"""
     if sys.platform != "win32":
@@ -1182,17 +1099,6 @@ UPLOAD_MAX, UPLOAD_MAX_GB = _upload_limit_bytes()
 
 
 # ============================================================ 签名 / 解析
-def make_sign(s, now_ms=None):
-    if now_ms is None:
-        now_ms = int(time.time() * 1000)
-    tag = f"{now_ms & 0xFF:02x}"
-    inner = hashlib.md5((s + tag + "C" + SALT_INNER).encode()).hexdigest()
-    outer = hashlib.sha256((SALT_OUTER + inner + SALT_INNER).encode()).hexdigest()
-    return "xtdo_" + tag + outer[16:]
-
-
-def enc(s):
-    return urllib.parse.quote(s, safe="!'()*-._~")
 
 
 class Resolver:
@@ -1251,34 +1157,9 @@ class Resolver:
 
 
 # B 站画质代号 → 人话
-QN_LABEL = {30011: "360P", 30032: "480P", 30064: "720P", 30080: "1080P",
-            30112: "1080P+", 30116: "1080P60", 30120: "4K", 30121: "8K",
-            30216: "64K", 30232: "132K", 30280: "192K", 30300: "杜比"}
 
 
 # 从任意文本里捞出链接：兼容“整段分享文案”“无协议头域名”“全角标点包裹”
-_URL_RE = re.compile(r'https?://[^\s<>"\'，。；、！？）】》」』]+', re.I)
-_BARE_RE = re.compile(
-    r'(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}(?::\d+)?'
-    r'(?:/[^\s<>"\'，。；、！？）】》」』]*)?', re.I)
-
-
-def extract_url(raw):
-    """返回 (归一化链接 or None, 是否做过提取)。"""
-    s = (raw or "").replace("\u200b", "").replace("\ufeff", "").strip()
-    m = _URL_RE.search(s)
-    if m:
-        u = m.group(0).rstrip(".,;:!?")
-        return u, u != s
-    m = _BARE_RE.search(s)
-    if m:
-        u = "https://" + m.group(0).rstrip(".,;:!?")
-        return u, True
-    return None, False
-
-
-SHORT_HOSTS = ("b23.tv", "v.douyin.com", "xhslink.com", "t.cn", "dwz.cn",
-               "v.kuaishou.com", "url.cn", "suo.im")
 
 
 def expand_short(url, timeout=8):
@@ -1286,68 +1167,18 @@ def expand_short(url, timeout=8):
     host = (urllib.parse.urlparse(url).netloc or "").lower()
     if not any(h in host for h in SHORT_HOSTS):
         return None
+    if not _url_allowed(url):
+        return None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _SAFE_OPENER.open(req, timeout=timeout) as r:
             final = r.geturl()
         return final if final and final != url else None
     except Exception:
         return None
 
 
-IMG_LINK_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heic")
-
-
-def split_images(links):
-    """把图片链接从一堆直链里挑出来。
-
-    小红书图文、快手图集、Pixiv 这类返回的全是图片，
-    如果直接塞进 classify() 会被当成视频流，下载下来是个 .mp4 后缀的图片。
-    """
-    imgs, rest = [], []
-    for u in links:
-        p = u.split("?")[0].split("#")[0].lower()
-        if p.endswith(IMG_LINK_EXTS):
-            imgs.append({"url": u, "label": "图片", "qn": 0})
-        else:
-            rest.append(u)
-    return imgs, rest
-
-
-def classify(links):
-    videos, audios, mp4s = [], [], []
-    for u in links:
-        path = u.split("?")[0]
-        if path.endswith(".mp4"):
-            mp4s.append({"url": u, "label": "单文件", "qn": 0})
-            continue
-        m = re.search(r"-(\d+)\.m4s$", path)
-        qn = int(m.group(1)) if m else 0
-        item = {"url": u, "qn": qn, "label": QN_LABEL.get(qn, str(qn) if qn else "流")}
-        if qn >= 30200:
-            audios.append(item)
-        elif path.endswith((".mp3", ".m4a")):
-            audios.append(item)
-        else:
-            videos.append(item)
-    videos.sort(key=lambda x: -x["qn"])
-    audios.sort(key=lambda x: -x["qn"])
-    return videos, audios, mp4s
-
-
 # ============================================================ 下载
-def cdn_headers(url):
-    host = (urllib.parse.urlparse(url).netloc or "").lower()
-    if "bilivideo" in host or "bilibili" in host:
-        ref = "https://www.bilibili.com/"
-    elif "douyin" in host or "bytecdn" in host or "zjcdn" in host:
-        ref = "https://www.douyin.com/"
-    elif "xhscdn" in host or "xiaohongshu" in host:
-        ref = "https://www.xiaohongshu.com/"
-    else:
-        ref = f"https://{host}/"
-    return {"User-Agent": UA, "Referer": ref, "Accept": "*/*",
-            "Accept-Language": "zh-CN,zh;q=0.9", "Origin": ref.rstrip("/")}
 
 
 def find_ffmpeg():
@@ -1371,12 +1202,14 @@ def find_ffmpeg():
 
 def save_stream(url, dest, on_progress=None):
     """下载到 dest。文件已存在且有内容时用 Range 续传，断网不用从头来。"""
+    if not _url_allowed(url):
+        raise RuntimeError("只接受公开的链接，内网地址不能下载")
     have = os.path.getsize(dest) if os.path.isfile(dest) else 0
     req = urllib.request.Request(url, headers=cdn_headers(url))
     if have:
         req.add_header("Range", f"bytes={have}-")
     try:
-        r = urllib.request.urlopen(req, timeout=120)
+        r = _SAFE_OPENER.open(req, timeout=120)
     except urllib.error.HTTPError as e:
         if e.code == 416:          # 已经有全量了
             return
@@ -1412,26 +1245,6 @@ def save_stream(url, dest, on_progress=None):
                 got += len(chunk)
                 if on_progress:
                     on_progress(got, total)
-
-
-TASK_SEM = threading.Semaphore(2)   # 同时最多跑 2 个 ffmpeg 任务，多了打满 CPU
-DL_SEM = threading.Semaphore(3)     # 下载是 IO 密集型，可以比转码多几个
-
-PROCS = {}          # tid -> Popen，用于中途取消
-CANCELLED = set()   # 被用户取消的 tid
-
-
-def _kill_task(tid):
-    """杀掉正在跑的任务进程。返回是否真的杀掉了。"""
-    p = PROCS.get(tid)
-    if not p or p.poll() is not None:
-        return False
-    CANCELLED.add(tid)
-    try:
-        p.kill()
-        return True
-    except Exception:
-        return False
 
 
 def _clean_uploads(max_age_h=24):
@@ -1472,27 +1285,6 @@ def _upload_janitor():
         _clean_uploads()
 
 
-def set_task(tid, **kw):
-    with LOCK:
-        TASKS.setdefault(tid, {}).update(kw)
-        # 任务记录不清会一直涨，超量就把已结束的丢掉
-        if len(TASKS) > 300:
-            for k in [k for k, v in TASKS.items()
-                      if v.get("state") in ("done", "error")]:
-                TASKS.pop(k, None)
-                if len(TASKS) <= 200:
-                    break
-
-
-def _clean_parts(parts):
-    """临时目录空了就删掉，别在下载目录留一个空文件夹。"""
-    try:
-        if os.path.isdir(parts) and not os.listdir(parts):
-            os.rmdir(parts)
-    except Exception:
-        pass
-
-
 def upload_dir():
     """上传的临时文件跟着下载目录走——用户通常把下载放在大容量盘，
     放系统盘（%LOCALAPPDATA%）遇到 C 盘紧张会直接失败。"""
@@ -1513,24 +1305,6 @@ def upload_dir():
     return d
 
 
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv", ".m4v", ".ts", ".wmv"}
-AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg", ".opus", ".wma"}
-ALL_UPLOAD_EXTS = VIDEO_EXTS | AUDIO_EXTS
-
-
-def safe_upload_name(fn):
-    base = os.path.basename(fn or "video")
-    stem, ext = os.path.splitext(base)
-    ext = ext.lower()
-    # 认识的扩展名原样保留；不认识的只要格式正常也保留，别偷偷改成 .mp4
-    allowed = ALL_UPLOAD_EXTS | globals().get("IMG_EXTS", set())
-    if ext not in allowed:
-        if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
-            ext = ".mp4"
-    stem = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", stem).strip(" .") or "video"
-    return stem[:60] + ext
-
-
 def _gif_cmd(ff, src, out, fps, width, start, duration):
     vf = (f"fps={fps},scale={width}:-1:flags=lanczos,"
           f"split[s0][s1];[s0]palettegen=stats_mode=diff[p];"
@@ -1546,19 +1320,24 @@ def _gif_cmd(ff, src, out, fps, width, start, duration):
 
 
 def _render_gif(tid, ff, src, out, fps, width, start, duration, pct_from, pct_to):
-    """跑一次转换，带进度。"""
+    """跑一次转换，带超时与取消。"""
     cmd = _gif_cmd(ff, src, out, fps, width, start, duration)
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True,
                             encoding="utf-8", errors="replace",
                             universal_newlines=True)
-    PROCS[tid] = proc
-    # 简化：只在开始时给个进度，避免 -stats 与迭代冲突
+    _reg_proc(tid, proc)
     set_task(tid, progress=pct_from)
-    proc.communicate()
-    PROCS.pop(tid, None)
-    if tid in CANCELLED:
-        CANCELLED.discard(tid)
+    try:
+        proc.communicate(timeout=600)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError("GIF 转换超时（超过 10 分钟），已自动中止")
+    finally:
+        _pop_proc(tid)
+    if _consume_cancelled(tid):
+        _cleanup_partial(out)
         raise RuntimeError("已取消")
     set_task(tid, progress=pct_to)
     return proc.returncode == 0 and os.path.isfile(out)
@@ -1573,26 +1352,34 @@ def to_gif_job(tid, src, out_dir, base, fps, width, start, duration,
 
 def _to_gif_job(tid, src, out_dir, base, fps, width, start, duration,
                 target_kb=None):
+    final = None
+    trial = None
     try:
         ff = find_ffmpeg()
         if not ff:
             raise RuntimeError("没有 ffmpeg，无法转换")
+        if os.path.splitext(src)[1].lower() in IMG_EXTS:
+            raise RuntimeError("这是图片不是视频，切到「图片」标签去转格式")
         os.makedirs(out_dir, exist_ok=True)
-        base = unique_base(out_dir, base)
+        base = unique_base(out_dir, base, ".gif")
 
         fps = max(2, min(30, int(fps or 12)))
-        start = start or None
-        duration = duration or None
+        start = float(start) if start not in (None, "") else None
+        duration = float(duration) if duration not in (None, "") else None
+        if start is not None and start < 0:
+            raise RuntimeError("开始时间不能是负数")
+        if duration is not None and duration <= 0:
+            raise RuntimeError("时长必须大于 0")
 
         # ---- 目标体积模式：迭代调宽度 ----
         if target_kb:
             target_bytes = max(20 * 1024, int(float(target_kb) * 1024))
             total_dur = _video_duration(ff, src) or 0
-            eff = float(duration) if duration else max(0.2, total_dur - float(start or 0))
+            eff = duration if duration else max(0.2, total_dur - (start or 0))
 
-            tmpdir = os.path.join(DATA_DIR, ".uploads")
-            os.makedirs(tmpdir, exist_ok=True)
-            trial = os.path.join(tmpdir, f"{tid}.trial.gif")
+            # 临时文件跟着下载盘走，不往 C 盘 DATA_DIR\.uploads 塞 / Use upload_dir() instead of C:
+            tmpdir = upload_dir()
+            trial = os.path.join(tmpdir, f".{tid}.trial.gif")
             width_now = 640
             best = None
 
@@ -1603,6 +1390,10 @@ def _to_gif_job(tid, src, out_dir, base, fps, width, start, duration,
                     ok = _render_gif(tid, ff, src, trial, fps, width_now,
                                      start, duration, 10 + attempt * 14,
                                      10 + attempt * 14)
+                except RuntimeError as e:
+                    if "已取消" in str(e) or "超时" in str(e):
+                        raise
+                    ok = False
                 except Exception:
                     ok = False
                 if not ok:
@@ -1611,22 +1402,20 @@ def _to_gif_job(tid, src, out_dir, base, fps, width, start, duration,
                 best = (width_now, size)
                 if size <= target_bytes:
                     break
-                # GIF 体积约正比于像素面积，按面积比开方换算线性缩放
                 ratio = (target_bytes / size) ** 0.6
                 next_w = max(80, int(width_now * ratio))
                 if next_w >= width_now:
                     next_w = max(80, width_now - 40)
                 width_now = next_w
                 if width_now <= 80 and size > target_bytes:
-                    # 宽度到底还超，降帧率
                     fps = max(4, fps // 2)
 
-            if not best:
+            if not best or not os.path.isfile(trial):
                 raise RuntimeError("转换失败，检查视频是否可读")
 
             final = os.path.join(out_dir, base + ".gif")
-            # 临时文件在 .uploads，输出目录可能在另一个盘，os.replace 跨盘会失败
             shutil.move(trial, final)
+            trial = None
             _verify_gif(ff, final, best[0], eff)
             set_task(tid, state="done", progress=100, stage="完成",
                      file=os.path.basename(final),
@@ -1640,11 +1429,13 @@ def _to_gif_job(tid, src, out_dir, base, fps, width, start, duration,
         set_task(tid, state="downloading", stage="转换中", progress=5)
         if not _render_gif(tid, ff, src, final, fps, width, start, duration, 5, 95):
             raise RuntimeError("转换失败，检查视频是否可读")
-        want = float(duration) if duration else max(0.2, (_video_duration(ff, src) or 0) - float(start or 0))
+        want = duration if duration else max(0.2, (_video_duration(ff, src) or 0) - (start or 0))
         _verify_gif(ff, final, width, want)
         set_task(tid, state="done", progress=100, stage="完成",
                  file=os.path.basename(final), size=os.path.getsize(final))
     except Exception as e:
+        _cleanup_partial(trial)
+        _cleanup_partial(final)
         set_task(tid, state="error", stage=str(e)[:200], progress=100)
 
 
@@ -1664,8 +1455,6 @@ def _verify_gif(ff, path, expect_width=None, expect_dur=None):
 
 # 各输出高度下 H.264 的相对合理最低码率（kbps）。低于这个值画面开始糊、
 # 大面积拖影，再低就成马赛克了——不如直接拒绝，让用户把体积调大。
-MIN_KBPS_BY_HEIGHT = {360: 400, 480: 700, 720: 1200, 1080: 2000,
-                      1440: 3500, 2160: 6000}
 
 
 def _probe_video(ff, path, timeout=20):
@@ -1687,65 +1476,6 @@ def _probe_video(ff, path, timeout=20):
         return 0, 0, 0.0, 0.0
 
 
-def _explain_error(msg):
-    """把 ffmpeg 的英文报错翻成人话，翻不了就返回 None。"""
-    m = (msg or "").lower()
-    if "no such file" in m or "cannot open" in m:
-        return "找不到源文件，可能已经被删掉了"
-    if "moov atom not found" in m or "invalid data" in m:
-        return "视频文件损坏或没下载完整，读不出来"
-    if "no space left" in m:
-        return "磁盘空间不足，清理一下再试"
-    if "does not contain any stream" in m or "no video" in m:
-        return "这个文件里没有视频画面，没法压缩"
-    if "permission denied" in m:
-        return "文件被占用，关掉正在播放它的程序再试"
-    if "unknown encoder" in m or "encoder not found" in m:
-        return "当前 ffmpeg 缺少需要的编码器，换个压缩方式试试"
-    if "invalid argument" in m:
-        return "参数不合法，检查一下分辨率和帧率"
-    if "certificate_verify" in m or "ssl" in m:
-        return "证书校验失败，可能是网络代理或防火墙拦了，换条网络试试"
-    if "timed out" in m or "timeout" in m:
-        return "连接超时，服务器没响应，稍后再试"
-    if "name or service not known" in m or "getaddrinfo" in m or "nodename" in m:
-        return "域名解析失败，检查一下网络"
-    if "connection refused" in m or "connection reset" in m:
-        return "连接被拒绝或中断，链接可能失效了"
-    if "404" in m or "not found" in m:
-        return "文件不存在，链接可能已经过期"
-    if "403" in m or "forbidden" in m:
-        return "服务器拒绝访问（403），这个链接可能需要 cookie 或已失效"
-    return None
-
-
-def _fail(tid, err):
-    """统一的失败处理：能给中文说明就给，给不出才显示原文。"""
-    raw = str(err)
-    set_task(tid, state="error", stage=(_explain_error(raw) or raw)[:200], progress=100)
-
-
-def _min_video_kbps(height, fps=30):
-    """按目标分辨率和帧率算出可接受的最低视频码率。"""
-    try:
-        h = int(height or 720)
-    except (TypeError, ValueError):
-        h = 720
-    pick = 8000
-    for th in sorted(MIN_KBPS_BY_HEIGHT):
-        if h <= th:
-            pick = MIN_KBPS_BY_HEIGHT[th]
-            break
-    # 高帧率需要更多码率，但不必线性放大
-    try:
-        f = float(fps or 30)
-        if f > 30:
-            pick = int(pick * (f / 30) ** 0.7)
-    except (TypeError, ValueError):
-        pass
-    return pick
-
-
 def trim_job(tid, src, out_dir, base, start, duration, mode="reencode"):
     """裁剪片段。mode=copy 快但只能切在关键帧上，reencode 精确但慢。"""
     with TASK_SEM:
@@ -1753,6 +1483,7 @@ def trim_job(tid, src, out_dir, base, start, duration, mode="reencode"):
 
 
 def _trim_job(tid, src, out_dir, base, start, duration, mode="reencode"):
+    final = None
     try:
         ff = find_ffmpeg()
         if not ff:
@@ -1767,16 +1498,19 @@ def _trim_job(tid, src, out_dir, base, start, duration, mode="reencode"):
 
         os.makedirs(out_dir, exist_ok=True)
         total = _video_duration(ff, src) or 0
-        st = max(0.0, float(start or 0))
-        du = float(duration) if duration else None
+        st = float(start or 0)
+        if st < 0:
+            raise RuntimeError("开始时间不能是负数")
+        du = float(duration) if duration not in (None, "") else None
+        if du is not None and du <= 0:
+            raise RuntimeError("时长必须大于 0")
         if total and st >= total:
             raise RuntimeError(f"开始时间 {st:.1f}s 超出了视频总长 {total:.1f}s")
         if du is None and total:
             du = max(0.5, total - st)
 
-        final = os.path.join(out_dir, unique_base(out_dir, base) + ".mp4")
+        final = os.path.join(out_dir, unique_base(out_dir, base, ".mp4") + ".mp4")
         cmd = [ff, "-y", "-loglevel", "error", "-stats"]
-        # -ss 放在 -i 前面是快速定位，配合 copy 几乎瞬间完成
         if st > 0:
             cmd += ["-ss", f"{st:.3f}"]
         cmd += ["-i", src]
@@ -1790,22 +1524,7 @@ def _trim_job(tid, src, out_dir, base, start, duration, mode="reencode"):
         cmd += ["-movflags", "+faststart", final]
 
         set_task(tid, state="downloading", stage="裁剪中", progress=5)
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace")
-        PROCS[tid] = proc
-        pct = 5
-        for line in proc.stderr:
-            m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
-            if m and du:
-                sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                pct = max(pct, min(96, 5 + int(sec / du * 91)))
-                set_task(tid, progress=pct)
-        proc.wait()
-        PROCS.pop(tid, None)
-        if tid in CANCELLED:
-            CANCELLED.discard(tid)
-            raise RuntimeError("已取消")
+        proc = _run_ffmpeg_with_progress(tid, cmd, du, 5, 91)
 
         if proc.returncode != 0 or not os.path.isfile(final):
             raise RuntimeError("裁剪失败，检查时间段是否超出视频范围")
@@ -1818,14 +1537,8 @@ def _trim_job(tid, src, out_dir, base, start, duration, mode="reencode"):
                  file=os.path.basename(final), size=os.path.getsize(final),
                  note=f"{st:.1f}s 起 · 时长 {od:.1f}s")
     except Exception as e:
+        _cleanup_partial(final)
         set_task(tid, state="error", stage=str(e)[:200], progress=100)
-
-
-AUDIO_CODEC = {
-    "mp3": (["-c:a", "libmp3lame", "-q:a", "2"], ".mp3"),
-    "m4a": (["-c:a", "aac", "-b:a", "192k"], ".m4a"),
-    "wav": (["-c:a", "pcm_s16le"], ".wav"),
-}
 
 
 def audio_job(tid, src, out_dir, base, fmt="mp3", start=None, duration=None):
@@ -1835,49 +1548,43 @@ def audio_job(tid, src, out_dir, base, fmt="mp3", start=None, duration=None):
 
 
 def _audio_job(tid, src, out_dir, base, fmt="mp3", start=None, duration=None):
+    final = None
     try:
         ff = find_ffmpeg()
         if not ff:
             raise RuntimeError("没有 ffmpeg，无法提取音频")
-                # 图片也能被 ffmpeg 当单帧视频读，所以先按扩展名挡掉
-        if os.path.splitext(src)[1].lower() in IMG_EXTS:
-            raise RuntimeError("这是图片不是视频，切到「图片」标签去转格式")
-        # 再确认里面真有视频流，别等 ffmpeg 跑到一半才报错
-        _pw, _ph, _pf, _pd = _probe_video(ff, src)
-        if _pw <= 0 or _ph <= 0:
-            raise RuntimeError("这个文件里没有视频画面，换个操作试试")
+        src_ext = os.path.splitext(src)[1].lower()
+        # 图片不能抽音频，但纯音频文件必须放行转码 / Allow audio-only inputs
+        if src_ext in IMG_EXTS:
+            raise RuntimeError("这是图片不是视频/音频，切到「图片」标签去转格式")
+        if src_ext not in AUDIO_EXTS:
+            _pw, _ph, _pf, _pd = _probe_video(ff, src)
+            if _pw <= 0 or _ph <= 0:
+                raise RuntimeError("这个文件里没有视频或音频流，换个操作试试")
+
+        st = float(start) if start not in (None, "") else None
+        du = float(duration) if duration not in (None, "") else None
+        if st is not None and st < 0:
+            raise RuntimeError("开始时间不能是负数")
+        if du is not None and du <= 0:
+            raise RuntimeError("时长必须大于 0")
 
         os.makedirs(out_dir, exist_ok=True)
         fmt = fmt if fmt in AUDIO_CODEC else "mp3"
         codec, ext = AUDIO_CODEC[fmt]
         total = _video_duration(ff, src) or 0
 
-        final = os.path.join(out_dir, unique_base(out_dir, base) + ext)
+        final = os.path.join(out_dir, unique_base(out_dir, base, ext) + ext)
         cmd = [ff, "-y", "-loglevel", "error", "-stats"]
-        if start:
-            cmd += ["-ss", f"{float(start):.3f}"]
+        if st:
+            cmd += ["-ss", f"{st:.3f}"]
         cmd += ["-i", src]
-        if duration:
-            cmd += ["-t", f"{float(duration):.3f}"]
+        if du:
+            cmd += ["-t", f"{du:.3f}"]
         cmd += ["-vn"] + codec + [final]
 
         set_task(tid, state="downloading", stage="提取音频", progress=5)
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace")
-        PROCS[tid] = proc
-        pct = 5
-        for line in proc.stderr:
-            m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
-            if m and total:
-                sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                pct = max(pct, min(96, 5 + int(sec / total * 91)))
-                set_task(tid, progress=pct)
-        proc.wait()
-        PROCS.pop(tid, None)
-        if tid in CANCELLED:
-            CANCELLED.discard(tid)
-            raise RuntimeError("已取消")
+        proc = _run_ffmpeg_with_progress(tid, cmd, du or total, 5, 91)
 
         if proc.returncode != 0 or not os.path.isfile(final):
             raise RuntimeError("提取失败，这个文件可能没有音轨")
@@ -1888,19 +1595,8 @@ def _audio_job(tid, src, out_dir, base, fmt="mp3", start=None, duration=None):
                  file=os.path.basename(final), size=os.path.getsize(final),
                  note=f"{fmt.upper()}")
     except Exception as e:
+        _cleanup_partial(final)
         set_task(tid, state="error", stage=str(e)[:200], progress=100)
-
-
-CONVERT_PRESET = {
-    "mp4": (["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"], ".mp4"),
-    "webm": (["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0",
-              "-c:a", "libopus", "-b:a", "96k"], ".webm"),
-    "mov": (["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "128k"], ".mov"),
-    "mkv": (["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "128k"], ".mkv"),
-}
 
 
 def convert_job(tid, src, out_dir, base, target="mp4"):
@@ -1910,14 +1606,13 @@ def convert_job(tid, src, out_dir, base, target="mp4"):
 
 
 def _convert_job(tid, src, out_dir, base, target="mp4"):
+    final = None
     try:
         ff = find_ffmpeg()
         if not ff:
             raise RuntimeError("没有 ffmpeg，无法转格式")
-                # 图片也能被 ffmpeg 当单帧视频读，所以先按扩展名挡掉
         if os.path.splitext(src)[1].lower() in IMG_EXTS:
             raise RuntimeError("这是图片不是视频，切到「图片」标签去转格式")
-        # 再确认里面真有视频流，别等 ffmpeg 跑到一半才报错
         _pw, _ph, _pf, _pd = _probe_video(ff, src)
         if _pw <= 0 or _ph <= 0:
             raise RuntimeError("这个文件里没有视频画面，换个操作试试")
@@ -1927,26 +1622,11 @@ def _convert_job(tid, src, out_dir, base, target="mp4"):
         codec, ext = CONVERT_PRESET[target]
         total = _video_duration(ff, src) or 0
 
-        final = os.path.join(out_dir, unique_base(out_dir, base) + ext)
+        final = os.path.join(out_dir, unique_base(out_dir, base, ext) + ext)
         cmd = [ff, "-y", "-loglevel", "error", "-stats", "-i", src] + codec + [final]
 
         set_task(tid, state="downloading", stage=f"转 {target.upper()}", progress=5)
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace")
-        PROCS[tid] = proc
-        pct = 5
-        for line in proc.stderr:
-            m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
-            if m and total:
-                sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                pct = max(pct, min(96, 5 + int(sec / total * 91)))
-                set_task(tid, progress=pct)
-        proc.wait()
-        PROCS.pop(tid, None)
-        if tid in CANCELLED:
-            CANCELLED.discard(tid)
-            raise RuntimeError("已取消")
+        proc = _run_ffmpeg_with_progress(tid, cmd, total, 5, 91)
 
         if proc.returncode != 0 or not os.path.isfile(final):
             raise RuntimeError("转换失败，检查源文件是否完好")
@@ -1957,21 +1637,8 @@ def _convert_job(tid, src, out_dir, base, target="mp4"):
                  file=os.path.basename(final), size=os.path.getsize(final),
                  note=f"→ {target.upper()}")
     except Exception as e:
+        _cleanup_partial(final)
         set_task(tid, state="error", stage=str(e)[:200], progress=100)
-
-
-IMG_TARGETS = {
-    "jpg":  ("JPEG", ".jpg"),
-    "jpeg": ("JPEG", ".jpg"),
-    "png":  ("PNG", ".png"),
-    "webp": ("WEBP", ".webp"),
-    "avif": ("AVIF", ".avif"),
-    "bmp":  ("BMP", ".bmp"),
-    "tiff": ("TIFF", ".tiff"),
-}
-
-IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".tiff", ".tif",
-            ".gif", ".heic", ".heif", ".ico", ".jfif"}
 
 
 def img_convert_job(tid, src, out_dir, base, target="webp", quality=82, maxsize=None):
@@ -1990,17 +1657,16 @@ def img_convert_job(tid, src, out_dir, base, target="webp", quality=82, maxsize=
 
             set_task(tid, state="downloading", stage="读取图片", progress=10)
             try:
-                im = Image.open(src)
-                im.load()
+                with Image.open(src) as opened:
+                    opened.load()
+                    animated = bool(getattr(opened, "is_animated", False))
+                    im = opened.copy()
             except Exception as e:
                 raise RuntimeError(f"这张图片打不开，可能损坏或格式不支持（{e}）")
 
             ow, oh = im.size
             if ow <= 0 or oh <= 0:
                 raise RuntimeError("图片尺寸异常，没法转换")
-
-            # 只在动图时提示会丢帧
-            animated = bool(getattr(im, "is_animated", False))
 
             try:
                 ms = int(maxsize) if maxsize else 0
@@ -2066,23 +1732,10 @@ def img_convert_job(tid, src, out_dir, base, target="webp", quality=82, maxsize=
             _fail(tid, e)
 
 
-IMG_ALIAS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heic")
-
-
-def _is_image_bytes(head):
-    """看文件头判断是不是真图片，防着服务器返回一坨 HTML 错误页。"""
-    if not head or len(head) < 12:
-        return False
-    return (head[:3] == b"\xff\xd8\xff"                       # jpeg
-            or head[:8] == b"\x89PNG\r\n\x1a\n"               # png
-            or head[:4] == b"RIFF"                            # webp
-            or head[:6] in (b"GIF87a", b"GIF89a")             # gif
-            or head[4:8] == b"ftyp")                          # avif/heic
-
-
 def img_download_job(tid, url, out_dir, name):
     """下载单张图片（图集里的一张）。"""
     with DL_SEM:
+        tmp = None
         try:
             os.makedirs(out_dir, exist_ok=True)
             path = url.split("?")[0].split("#")[0].lower()
@@ -2092,7 +1745,7 @@ def img_download_job(tid, url, out_dir, name):
                     ext = ".jpg" if e == ".jpeg" else e
                     break
 
-            base = unique_base(out_dir, name)
+            base = unique_base(out_dir, name, ext)
             final = os.path.join(out_dir, base + ext)
             tmp = final + ".part"
 
@@ -2115,8 +1768,8 @@ def img_download_job(tid, url, out_dir, name):
                      note=f"{sz // 1024} KB")
         except Exception as e:
             try:
-                if os.path.isfile(final + ".part"):
-                    os.remove(final + ".part")
+                if tmp and os.path.isfile(tmp):
+                    os.remove(tmp)
             except Exception:
                 pass
             _fail(tid, e)
@@ -2132,12 +1785,13 @@ def compress_video_job(tid, src, out_dir, base, height, fps, crf, target_mb):
 
 
 def _compress_video_job(tid, src, out_dir, base, height, fps, crf, target_mb):
+    final = None
     try:
         ff = find_ffmpeg()
         if not ff:
             raise RuntimeError("没有 ffmpeg，无法压缩")
         os.makedirs(out_dir, exist_ok=True)
-        base = unique_base(out_dir, base)
+        base = unique_base(out_dir, base, ".mp4")
         final = os.path.join(out_dir, base + ".mp4")
 
         total = _video_duration(ff, src) or 0
@@ -2209,22 +1863,7 @@ def _compress_video_job(tid, src, out_dir, base, height, fps, crf, target_mb):
         cmd += ["-movflags", "+faststart", final]
 
         set_task(tid, state="downloading", stage="压缩中", progress=3)
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace")
-        PROCS[tid] = proc
-        pct = 3
-        for line in proc.stderr:
-            m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
-            if m and total:
-                sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                pct = max(pct, min(97, 3 + int(sec / total * 94)))
-                set_task(tid, progress=pct)
-        proc.wait()
-        PROCS.pop(tid, None)
-        if tid in CANCELLED:
-            CANCELLED.discard(tid)
-            raise RuntimeError("已取消")
+        proc = _run_ffmpeg_with_progress(tid, cmd, total, 3, 94)
 
         if proc.returncode != 0 or not os.path.isfile(final):
             raise RuntimeError("压缩失败，检查视频是否可读")
@@ -2247,6 +1886,7 @@ def _compress_video_job(tid, src, out_dir, base, height, fps, crf, target_mb):
                  file=os.path.basename(final),
                  size=os.path.getsize(final), note=note)
     except Exception as e:
+        _cleanup_partial(final)
         _fail(tid, e)
 
 
@@ -2272,6 +1912,8 @@ def run_job(tid, video_url, audio_url, mp4_url, name, kind="video"):
 def _run_job(tid, video_url, audio_url, mp4_url, name, kind="video"):
     out = load_out()
     parts = os.path.join(out, ".parts")
+    final = None
+    tmp = vtmp = atmp = None
     try:
         os.makedirs(parts, exist_ok=True)
         name = unique_base(out, name)
@@ -2294,13 +1936,13 @@ def _run_job(tid, video_url, audio_url, mp4_url, name, kind="video"):
                     [ffmpeg, "-y", "-loglevel", "error", "-i", tmp, "-vn",
                      "-c:a", "libmp3lame", "-q:a", "2", final],
                     capture_output=True, text=True, encoding="utf-8", errors="replace")
-                os.remove(tmp)
                 if r.returncode != 0:
                     raise RuntimeError((r.stderr or "转码失败")[-300:])
             else:
                 # 没有 ffmpeg 就保留原始 AAC 容器，照样能播放
                 final = os.path.join(out, name + ".m4a")
                 os.replace(tmp, final)
+                tmp = None
 
             set_task(tid, state="done", progress=100, stage="完成",
                      file=os.path.basename(final))
@@ -2314,6 +1956,7 @@ def _run_job(tid, video_url, audio_url, mp4_url, name, kind="video"):
             save_stream(mp4_url, tmp, lambda g, t: set_task(
                 tid, progress=int(g * 100 / t) if t else 0))
             os.replace(tmp, final)
+            tmp = None
             set_task(tid, state="done", progress=100, stage="完成",
                      file=os.path.basename(final))
             return
@@ -2337,9 +1980,6 @@ def _run_job(tid, video_url, audio_url, mp4_url, name, kind="video"):
         cmd += ["-c", "copy", final]
         r = subprocess.run(cmd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace")
-        for f in (vtmp, atmp):
-            if os.path.exists(f):
-                os.remove(f)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or "合并失败")[-300:])
 
@@ -2347,16 +1987,16 @@ def _run_job(tid, video_url, audio_url, mp4_url, name, kind="video"):
                  file=os.path.basename(final))
 
     except Exception as e:
+        _cleanup_partial(final)
         set_task(tid, state="error", stage=str(e)[:200])
     finally:
+        for f in (tmp, vtmp, atmp):
+            _cleanup_partial(f)
         _clean_parts(parts)
 
 
 # ============================================================ 双通道解析
 # 国内平台先走原解析站（画质更稳），其余先走 yt-dlp（覆盖面广）
-SITE_FIRST = ("bilibili", "b23.tv", "douyin", "iesdouyin", "xiaohongshu",
-              "xhslink", "weibo", "kuaishou", "ixigua", "iqiyi", "youku",
-              "v.qq.com", "douban", "zhihu", "toutiao")
 
 
 def parse_via_site(url, extracted):
@@ -2390,7 +2030,7 @@ def parse_via_site(url, extracted):
         if not videos and not mp4s and not audios:
             out["warning"] = f"这是图文/图集，共 {len(images)} 张图，下面可以逐张或一键全下"
     elif not videos and not mp4s:
-        out["warning"] = ("只解析到音频，视频流没拿到。抖音、小红书这类平台现在需要 cookie，"
+        out["warning"] = ("只解析到音频，视频流没拿到。抖音这类平台现在需要 cookie，"
                           "先点「装插件」导出一次再导入") if audios else \
                          "没解析到可下载的内容，链接可能失效，或者这个平台需要 cookie"
     return out
@@ -2412,24 +2052,152 @@ def parse_via_ytdlp(url, extracted):
     return out
 
 
+def _read_cookie_value(domain_substr, cookie_name):
+    """按域名和名读取单条 cookie（供 BBDown 使用）/ Read one cookie value."""
+    with COOKIE_LOCK:
+        if not os.path.isfile(COOKIE_FILE):
+            return None
+        try:
+            with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line or line.startswith("#"):
+                        continue
+                    cols = line.rstrip("\r\n").split("\t")
+                    if len(cols) >= 7 and domain_substr in cols[0].lower() and cols[5] == cookie_name:
+                        return cols[6]
+        except OSError:
+            pass
+    return None
+
+
+def parse_via_bbdown(url, extracted):
+    """B 站 BBDown 可选通道 / Optional BBDown entry for Bilibili."""
+    if not find_bbdown():
+        return None
+    host = (urllib.parse.urlparse(url).netloc or "").lower()
+    if "bilibili" not in host and "b23.tv" not in host:
+        return None
+    title = fetch_title(url)
+    return {
+        "ok": True, "url": url, "extracted": extracted, "via": "bbdown",
+        "title": title or "",
+        "videos": [{"label": "最高画质", "height": 0, "via": "bbdown", "url": ""}],
+        "audios": [{"label": "音频", "via": "bbdown", "url": ""}],
+        "mp4s": [], "images": [],
+        "suggest": safe_name(title) if title else suggest_name(url),
+        "best": "BBDown 最高画质",
+    }
+
+
+def run_bbdown_job(tid, url, name, kind):
+    """调用 BBDown 下载 B 站视频或音频 / Run BBDown subprocess."""
+    with DL_SEM:
+        exe = find_bbdown()
+        out = load_out()
+        work = os.path.join(out, ".parts", f"bb_{tid}")
+        try:
+            if not exe:
+                raise RuntimeError("未找到 BBDown，放到 bin\\BBDown.exe 或加入 PATH")
+            if _consume_cancelled(tid):
+                raise RuntimeError("已取消")
+            if not _url_allowed(url):
+                raise RuntimeError("只接受公开的链接，内网地址不能下载")
+            os.makedirs(work, exist_ok=True)
+            os.makedirs(out, exist_ok=True)
+            ff = find_ffmpeg()
+            cmd = [exe, url, "--work-dir", work, "--file-pattern", "output"]
+            if ff:
+                cmd += ["--ffmpeg-path", ff]
+            sess = _read_cookie_value("bilibili", "SESSDATA")
+            if sess:
+                cmd += ["-c", f"SESSDATA={sess}"]
+            if kind == "mp3":
+                cmd += ["--audio-only"]
+            set_task(tid, state="downloading", stage="BBDown 下载中", progress=10)
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True,
+                                    encoding="utf-8", errors="replace")
+            _reg_proc(tid, proc)
+            try:
+                _out, err = proc.communicate(timeout=1800)
+            finally:
+                _pop_proc(tid)
+            if _consume_cancelled(tid):
+                raise RuntimeError("已取消")
+            got = _pick_newest_media(work)
+            if proc.returncode != 0 or not got:
+                raise RuntimeError((err or "BBDown 下载失败")[-200:])
+            ext = os.path.splitext(got)[1].lower() or (".mp3" if kind == "mp3" else ".mp4")
+            base = unique_base(out, name, ext)
+            final = os.path.join(out, base + ext)
+            os.replace(got, final)
+            set_task(tid, state="done", progress=100, stage="完成",
+                     file=os.path.basename(final), size=os.path.getsize(final))
+        except Exception as e:
+            set_task(tid, state="error", stage=str(e)[:200], progress=100)
+        finally:
+            _consume_cancelled(tid)
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def parse_via_cobalt(url, extracted):
+    """自建 cobalt 实例解析（海外兜底）/ Self-hosted cobalt fallback."""
+    cfg = load_cobalt_config()
+    endpoint = cfg["url"]
+    if not endpoint:
+        return None
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        return None
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": UA,
+    }
+    if cfg["api_key"]:
+        headers["Authorization"] = f"Api-Key {cfg['api_key']}"
+    payload = json.dumps({"url": url, "videoQuality": "1080"}).encode("utf-8")
+    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d = json.loads(r.read(_HTTP_TEXT_MAX_BYTES).decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    st = d.get("status")
+    mp4s, images, audios = [], [], []
+    if st in ("tunnel", "redirect"):
+        media_url = d.get("url") or ""
+        # 校验返回直链，防止异常实例指向内网 / Validate returned URL against SSRF
+        if not media_url or not _url_allowed(media_url):
+            return None
+        mp4s.append({"label": "cobalt", "url": media_url, "qn": 0})
+    elif st == "picker":
+        for item in d.get("picker") or []:
+            u = (item or {}).get("url") or ""
+            if not u or not _url_allowed(u):
+                continue
+            if item.get("type") == "photo":
+                images.append(u)
+            else:
+                mp4s.append({"label": "cobalt", "url": u, "qn": 0})
+        au = d.get("audio") or ""
+        if au and _url_allowed(au):
+            audios.append({"label": "音频", "url": au, "qn": 0})
+    else:
+        return None
+    if not mp4s and not images and not audios:
+        return None
+    return {
+        "ok": True, "url": url, "extracted": extracted, "via": "cobalt",
+        "title": "", "videos": [], "audios": audios, "mp4s": mp4s, "images": images,
+        "suggest": suggest_name(url),
+        "best": f"{len(images)} 张图片" if images and not mp4s else "cobalt",
+    }
+
+
 def _has_cookie_for(domain):
     return any(domain in d for d in _read_cookie_domains())
-
-
-def _label_num(label):
-    m = re.match(r"(\d+)", str(label or ""))
-    return int(m.group(1)) if m else 0
-
-
-def _pick_better(a, b):
-    """两条通道都有结果时，选最高画质更高的那个。"""
-    if not a:
-        return b
-    if not b:
-        return a
-    ha = max([_label_num(v.get("label")) for v in (a.get("videos") or [])] or [0])
-    hb = max([_label_num(v.get("label")) for v in (b.get("videos") or [])] or [0])
-    return a if ha >= hb else b
 
 
 # ============================================================ HTTP
@@ -2471,6 +2239,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = end - start + 1
         self.send_response(206 if partial else 200)
         self.send_header("Content-Type", mime)
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
@@ -2520,17 +2289,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _same_origin(self):
         """挡住其它网页对本服务的跨站请求（CSRF）。
         浏览器跨站 POST 一定会带 Origin，比对 Host 即可。
-        自家扩展（chrome-extension://）放行。"""
-        host = (self.headers.get("Host") or "").lower()
-
-        # DNS rebinding：攻击页面把 Host/Origin 都写成自己的域名（evil.com:8765），
-        # 只比对 Origin 和 Host 会放行。Host 必须是本机地址才算数。
-        _hn = host.split(":")[0].strip("[]")
-        if _hn not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        扩展来源仅放行自家同步用到的 POST /api/cookies/raw。"""
+        host = (self.headers.get("Host") or "").lower().strip()
+        try:
+            _hn = (urllib.parse.urlparse("http://" + host).hostname or "").lower()
+        except Exception:
+            return False
+        if _hn not in ("127.0.0.1", "localhost", "::1"):
             return False
         org = (self.headers.get("Origin") or "")
         if org.startswith(("chrome-extension://", "moz-extension://")):
-            return True
+            req_path = urllib.parse.urlparse(getattr(self, "path", "")).path
+            return getattr(self, "command", "") == "POST" and req_path == "/api/cookies/raw"
         for hdr in ("Origin", "Referer"):
             v = self.headers.get(hdr)
             if not v:
@@ -2546,7 +2316,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _handle_upload(self, ctype):
         if "multipart/form-data" not in (ctype or "").lower():
             return self._json({"error": "需要 multipart/form-data"}, 400)
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json({"error": "Content-Length 非法"}, 400)
         if n <= 0:
             return self._json({"error": "空文件"}, 400)
         if n > UPLOAD_MAX:
@@ -2558,8 +2331,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"error": "缺少 boundary"}, 400)
         delim = b"--" + (m.group(1) or m.group(2)).strip().encode()
 
-        # 流式写盘：大文件不能整个读进内存
-        tmp = os.path.join(upload_dir(), f".incoming_{int(time.time() * 1000)}")
+        # 加随机后缀，防止两个标签页同一毫秒上传互相覆盖 / Unique temp name per upload
+        tmp = os.path.join(upload_dir(), f".incoming_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}")
         fh = None
         buf = b""
         got = 0
@@ -2676,6 +2449,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"ffmpeg": bool(find_ffmpeg()), "out": load_out(),
                                "default": DEFAULT_OUT,
                                "places": common_places(),
+                               "channels": _channel_status(),
                                "upload_max_gb": round(UPLOAD_MAX_GB, 1),
                                "ram_total_gb": round(RAM_TOTAL_GB, 1),
                                "ram_free_gb": round(RAM_AVAIL_GB, 1)})
@@ -2716,7 +2490,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if p.path == "/api/extension":
             path = ensure_extension_dir()
-            return self._json({"ok": bool(path), "path": path or ""})
+            return self._json({"ok": bool(path), "path": path or "",
+                               "token": _load_or_create_ext_token()})
 
         if p.path == "/api/platforms":
             return self._json({"platforms": [
@@ -2738,7 +2513,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             os.makedirs(out, exist_ok=True)
             items = []
             for fn in os.listdir(out):
-                if fn.startswith(".") or not fn.endswith((".mp4", ".m4s", ".mp3", ".m4a")):
+                if fn.startswith(".") or not fn.lower().endswith(OUTPUT_FILE_EXTS):
                     continue
                 fp = os.path.join(out, fn)
                 try:
@@ -2763,11 +2538,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not os.path.isfile(fp):
                 return self._json({"error": "not found"}, 404)
             ext = os.path.splitext(fn)[1].lower()
-            mime = {".mp4": "video/mp4", ".m4v": "video/mp4",
-                    ".webm": "video/webm", ".mov": "video/quicktime",
-                    ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
-                    ".ts": "video/mp2t", ".flv": "video/x-flv",
-                    ".wmv": "video/x-ms-wmv"}.get(ext, "application/octet-stream")
+            mime = {
+                ".mp4": "video/mp4", ".m4v": "video/mp4",
+                ".webm": "video/webm", ".mov": "video/quicktime",
+                ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
+                ".ts": "video/mp2t", ".flv": "video/x-flv",
+                ".wmv": "video/x-ms-wmv",
+                ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
+                ".wav": "audio/wav", ".flac": "audio/flac",
+                ".ogg": "audio/ogg", ".opus": "audio/opus",
+                ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".png": "image/png", ".webp": "image/webp",
+                ".gif": "image/gif", ".avif": "image/avif",
+                ".bmp": "image/bmp",
+            }.get(ext, "application/octet-stream")
             return self._stream(fp, mime)
 
         if p.path == "/file":
@@ -2793,10 +2577,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # 浏览器跨站请求若用 text/plain 可绕过 CORS 预检，这里强制要求 JSON
         if not ctype.startswith("application/json"):
             return self._json({"error": "content-type must be application/json"}, 415)
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json({"error": "bad content-length"}, 400)
+        if n < 0:
+            return self._json({"error": "bad content-length"}, 400)
+        # 限制 JSON 请求体为 16MB，防止超大包耗尽内存 / Cap JSON body to 16MB
+        if n > 16 * 1024 * 1024:
+            return self._json({"error": "payload too large"}, 413)
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
+            return self._json({"error": "bad json"}, 400)
+        # 拒绝数组/字符串等非对象 JSON，避免 body.get() 崩溃断连 / Require JSON object
+        if not isinstance(body, dict):
             return self._json({"error": "bad json"}, 400)
 
         if p.path == "/api/parse":
@@ -2816,20 +2611,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             site_first = any(k in host for k in SITE_FIRST)
 
             if site_first:
-                result = parse_via_site(url, extracted) or parse_via_ytdlp(url, extracted)
+                result = parse_via_site(url, extracted)
+                if not result and "bilibili" in host:
+                    result = parse_via_bbdown(url, extracted)
+                if not result:
+                    result = parse_via_ytdlp(url, extracted)
                 # B 站登录态下 yt-dlp 能给 1080P，解析站固定 480P。
                 # 只有在 cookies.txt 里真有 bilibili 时才多跑一次 yt-dlp，取高的。
                 if "bilibili" in host and _has_cookie_for("bilibili.com"):
                     alt = parse_via_ytdlp(url, extracted)
                     result = _pick_better(result, alt)
             else:
-                result = parse_via_ytdlp(url, extracted) or parse_via_site(url, extracted)
+                result = (parse_via_ytdlp(url, extracted)
+                          or parse_via_cobalt(url, extracted)
+                          or parse_via_site(url, extracted))
 
             if not result:
                 if _need_cookie(url):
                     return self._json({
-                        "error": "这个站点要登录才能取到视频。用浏览器扩展导出 cookies.txt "
-                                 "放到程序目录（和 server.py 同一层）再试。"
+                        "error": "这个站点要登录才能取到视频。请在「平台登录状态」里点「导入文件」，"
+                                 "或用浏览器扩展同步登录态后再试。"
                     }, 200)
                 return self._json(
                     {"error": "这个链接没解析出可下载的内容，换个链接试试"}, 200)
@@ -2854,13 +2655,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(
                     {"error": "这看着不是 cookies.txt。要用 Netscape 格式的导出文件。"}, 400)
             try:
-                old = ""
-                if os.path.isfile(COOKIE_FILE):
-                    with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
-                        old = f.read()
-                merged = _merge_cookie_text(old, text)
-                with open(COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(merged)
+                _update_cookies(text, merge=True)
             except Exception as e:
                 return self._json({"error": f"写入失败：{e}"}, 500)
             return self._json({"ok": True, "status": cookie_status()})
@@ -2870,8 +2665,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not os.path.isfile(COOKIE_FILE):
                 return self._json({"error": "还没有 cookie，先导入一批再备份"}, 400)
             try:
-                with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
-                    text = f.read()
+                with COOKIE_LOCK:
+                    with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
+                        text = f.read()
                 if not text.strip():
                     return self._json({"error": "cookies.txt 是空的"}, 400)
                 data = vault_encrypt(text, pw)
@@ -2895,13 +2691,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not _valid_cookie_text(text):
                 return self._json({"error": "解密出来的内容不是 cookies.txt"}, 400)
             try:
-                with open(COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(text)
+                _update_cookies(text, merge=False)
             except Exception as e:
                 return self._json({"error": f"写入失败：{e}"}, 500)
             return self._json({"ok": True, "status": cookie_status()})
 
         if p.path == "/api/cookies/raw":
+            got_tok = (self.headers.get("X-VG-Token") or "").strip()
+            exp_tok = _load_or_create_ext_token()
+            # 常量时间比对口令，拦住其他恶意扩展伪造同步 / Constant-time token check
+            if not got_tok or not hmac.compare_digest(got_tok, exp_tok):
+                return self._json(
+                    {"error": "扩展配对口令不对，请在本地页面复制后填进扩展"}, 403)
             items = body.get("cookies") or []
             if not isinstance(items, list) or not items:
                 return self._json({"error": "没有收到 cookie"}, 400)
@@ -2909,12 +2710,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not text.strip("# Netscape HTTP Cookie File\n"):
                 return self._json({"error": "cookie 格式不对"}, 400)
             try:
-                old = ""
-                if os.path.isfile(COOKIE_FILE):
-                    with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
-                        old = f.read()
-                with open(COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(_merge_cookie_text(old, text))
+                _update_cookies(text, merge=True)
             except Exception as e:
                 return self._json({"error": f"写入失败：{e}"}, 500)
             return self._json({"ok": True, "count": len(items),
@@ -2974,7 +2770,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "这个文件不是图片"}, 400)
             base = os.path.splitext(fn)[0]
             tid = hashlib.md5(f"i{time.time()}{fn}".encode()).hexdigest()[:12]
-            set_task(tid, state="queued", stage="排队中", progress=0, kind="image")
+            set_task(tid, state="queued", stage="排队中", progress=0, kind="image", op="image")
             threading.Thread(
                 target=img_convert_job,
                 args=(tid, src, load_out(), base,
@@ -2990,7 +2786,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "先上传一个视频"}, 400)
             base = os.path.splitext(fn)[0] + "_clip"
             tid = hashlib.md5(f"t{time.time()}{fn}".encode()).hexdigest()[:12]
-            set_task(tid, state="queued", stage="排队中", progress=0, kind="video")
+            set_task(tid, state="queued", stage="排队中", progress=0, kind="video", op="trim")
             threading.Thread(
                 target=trim_job,
                 args=(tid, src, load_out(), base,
@@ -3006,7 +2802,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "先上传一个视频"}, 400)
             base = os.path.splitext(fn)[0]
             tid = hashlib.md5(f"a{time.time()}{fn}".encode()).hexdigest()[:12]
-            set_task(tid, state="queued", stage="排队中", progress=0, kind="video")
+            set_task(tid, state="queued", stage="排队中", progress=0, kind="video", op="audio")
             threading.Thread(
                 target=audio_job,
                 args=(tid, src, load_out(), base,
@@ -3022,7 +2818,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "先上传一个视频"}, 400)
             base = os.path.splitext(fn)[0]
             tid = hashlib.md5(f"v{time.time()}{fn}".encode()).hexdigest()[:12]
-            set_task(tid, state="queued", stage="排队中", progress=0, kind="video")
+            set_task(tid, state="queued", stage="排队中", progress=0, kind="video", op="convert")
             threading.Thread(
                 target=convert_job,
                 args=(tid, src, load_out(), base,
@@ -3037,7 +2833,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "先上传一个视频"}, 400)
             base = os.path.splitext(fn)[0] + "_compressed"
             tid = hashlib.md5(f"c{time.time()}{fn}".encode()).hexdigest()[:12]
-            set_task(tid, state="queued", stage="排队中", progress=0, kind="video")
+            set_task(tid, state="queued", stage="排队中", progress=0, kind="video", op="compress")
             threading.Thread(
                 target=compress_video_job,
                 args=(tid, src, load_out(), base,
@@ -3053,7 +2849,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "先上传一个视频"}, 400)
             base = os.path.splitext(fn)[0]
             tid = hashlib.md5(f"{time.time()}{fn}".encode()).hexdigest()[:12]
-            set_task(tid, state="queued", stage="排队中", progress=0, kind="gif")
+            set_task(tid, state="queued", stage="排队中", progress=0, kind="gif", op="gif")
             threading.Thread(
                 target=to_gif_job,
                 args=(tid, src, load_out(), base,
@@ -3070,6 +2866,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"ok": ok, "url": url,
                                "fallback": EXT_STORE_SEARCH,
                                "error": None if ok else "打不开浏览器"})
+
+        if p.path == "/api/extension/token/rotate":
+            return self._json({"ok": True,
+                               "token": _load_or_create_ext_token(rotate=True)})
 
         if p.path == "/api/extension/open":
             path = ensure_extension_dir()
@@ -3117,19 +2917,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "hint": "需要至少有一个浏览器（Chrome / Edge）当前没在运行。"
                                 "先把它完全退出（含后台进程），再点一次。",
                     }, 200)
-                old = ""
-                if os.path.isfile(COOKIE_FILE):
-                    with open(COOKIE_FILE, encoding="utf-8", errors="replace") as f:
-                        old = f.read()
-                merged = _merge_cookie_text(old, text)
-                with open(COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(merged)
+                _update_cookies(text, merge=True)
                 return self._json({"ok": True, "browser": browser,
                                    "notes": notes, "status": cookie_status()})
             except Exception as e:
                 return self._json({"error": f"获取失败：{e}"}, 500)
             finally:
                 AUTO_LOCK.release()
+
+        if p.path == "/api/channels/cobalt":
+            url = (body.get("url") or "").strip().rstrip("/")
+            key = (body.get("api_key") or "").strip()
+            keep_key = bool(body.get("keep_key"))
+            if url:
+                scheme = urllib.parse.urlparse(url).scheme
+                if scheme not in ("http", "https"):
+                    return self._json({"error": "cobalt 地址必须是 http 或 https"}, 400)
+            patch = {"cobalt_url": url}
+            if not url:
+                patch["cobalt_key"] = ""
+            elif not keep_key:
+                patch["cobalt_key"] = key
+            _save_config(patch)
+            return self._json({"ok": True, "channels": _channel_status()})
 
         if p.path == "/api/config":
             raw = (body.get("out") or "").strip().strip('"').strip("'")
@@ -3162,10 +2972,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 kind = "video"
             name = safe_name(body.get("name") or "video")
 
+            if via == "bbdown":
+                src = body.get("url")
+                if not src:
+                    return self._json({"error": "缺少视频链接"}, 400)
+                if not _url_allowed(src):
+                    return self._json(
+                        {"error": "只接受公开的链接，内网地址不能下载"}, 400)
+                tid = uuid.uuid4().hex[:12]
+                set_task(tid, state="queued", stage="排队中", progress=0,
+                         kind=kind, ext=".mp3" if kind == "mp3" else ".mp4")
+                threading.Thread(target=run_bbdown_job, daemon=True,
+                                 args=(tid, src, name, kind)).start()
+                return self._json({"id": tid, "kind": kind})
+
             if via == "ytdlp":
                 src = body.get("url")
                 if not src:
                     return self._json({"error": "缺少视频链接"}, 400)
+                if not _url_allowed(src):
+                    return self._json(
+                        {"error": "只接受公开的链接，内网地址不能下载"}, 400)
                 try:
                     height = int(body.get("height") or 0)
                 except (TypeError, ValueError):
@@ -3194,29 +3021,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path)
         if p.path == "/api/cookies":
             try:
-                if os.path.isfile(COOKIE_FILE):
-                    os.remove(COOKIE_FILE)
+                with COOKIE_LOCK:
+                    if os.path.isfile(COOKIE_FILE):
+                        os.remove(COOKIE_FILE)
                 return self._json({"ok": True, "status": cookie_status()})
             except Exception as e:
                 return self._json({"error": f"删除失败：{e}"}, 500)
         return self._json({"error": "not found"}, 404)
-
-
-def safe_name(s, maxlen=90):
-    s = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", s).strip(" .")
-    return s[:maxlen] or "video"
-
-
-def suggest_name(url):
-    u = urllib.parse.urlparse(url)
-    host = (u.netloc or "").lower().replace("www.", "")
-    m = re.search(r"(BV[0-9A-Za-z]{10})", url)
-    if m:
-        return "bilibili_" + m.group(1)
-    seg = [s for s in u.path.split("/") if s]
-    tail = re.sub(r"[^\w\-.]", "", seg[-1])[:24] if seg else ""
-    site = host.split(".")[0] or "video"
-    return f"{site}_{tail}" if tail else site
 
 
 class Server(socketserver.ThreadingTCPServer):

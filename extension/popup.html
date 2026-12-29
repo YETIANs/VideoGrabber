@@ -16,6 +16,14 @@
     padding:8px 10px;margin-bottom:12px;word-break:break-all;
   }
   .host b{color:#16161a;font-weight:500}
+  .tokwrap{margin-bottom:10px}
+  .tokwrap label{display:block;font-size:11.5px;color:var(--muted);margin-bottom:4px}
+  .tokwrap input{
+    width:100%;height:34px;border:1px solid var(--line);border-radius:8px;
+    padding:0 9px;font-family:ui-monospace,Consolas,monospace;font-size:12px;
+    color:#16161a;background:#fff;outline:none;
+  }
+  .tokwrap input:focus{border-color:#9a9aa4}
   button{
     width:100%;height:38px;border:0;border-radius:9px;background:#16161a;color:#fff;
     font-family:inherit;font-size:13px;font-weight:500;cursor:pointer;
@@ -34,11 +42,15 @@
 <body>
   <h1>同步登录状态</h1>
   <div class="host" id="host">读取中…</div>
+  <div class="tokwrap">
+    <label for="token">配对口令（首次粘贴一次）</label>
+    <input id="token" type="password" autocomplete="off" placeholder="从本地页面复制扩展口令">
+  </div>
   <button id="go">同步到本地提取器</button>
   <div class="msg" id="msg"></div>
   <div class="tip">
     同步的是<b>当前这个网站</b>的 cookie。多个平台就逐个打开、各点一次。<br>
-    需要本地程序正在运行（<code>127.0.0.1:8765</code>）。
+    口令在本地页面「平台登录状态 → 扩展口令」里复制。需要本地程序正在运行（<code>127.0.0.1:8765</code>）。
   </div>
   <script src="popup.js"></script>
 </body>

@@ -1,4 +1,5 @@
 const API = "http://127.0.0.1:8765/api/cookies/raw";
+const TOKEN_KEY = "vg_ext_token";
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,16 +44,27 @@ async function sync() {
   btn.disabled = true;
   btn.textContent = "同步中…";
   try {
+    const token = ($("token").value || "").trim();
+    if (!token) {
+      throw new Error("请先在本地页面复制「扩展口令」粘到这里");
+    }
+    await chrome.storage.local.set({ [TOKEN_KEY]: token });
     const { host, cookies } = await collectCookies();
     if (!cookies.length) {
       throw new Error("这个网站没有 cookie，先确认已登录");
     }
     const r = await fetch(API, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-VG-Token": token
+      },
       body: JSON.stringify({ host, cookies })
     });
     const d = await r.json();
+    if (r.status === 403) {
+      throw new Error(d.error || "配对口令不对，去本地页面复制最新的再贴一次");
+    }
     if (!d.ok) throw new Error(d.error || "保存失败");
     const names = (d.status?.platforms || [])
       .filter((p) => p.ok).map((p) => p.name);
@@ -73,12 +85,24 @@ async function sync() {
 
 (async () => {
   try {
+    const saved = await chrome.storage.local.get(TOKEN_KEY);
+    if (saved && saved[TOKEN_KEY]) $("token").value = saved[TOKEN_KEY];
+  } catch (e) { /* 忽略读取失败 */ }
+  try {
     const tab = await getTab();
     const u = new URL(tab.url);
-    $("host").innerHTML = "当前网站：<b>" + u.hostname + "</b>";
+    const hostEl = $("host");
+    hostEl.textContent = "当前网站：";
+    const b = document.createElement("b");
+    b.textContent = u.hostname;
+    hostEl.appendChild(b);
   } catch (e) {
     $("host").textContent = "请在网页上使用";
   }
 })();
 
+$("token").addEventListener("input", () => {
+  const val = ($("token").value || "").trim();
+  chrome.storage.local.set({ [TOKEN_KEY]: val }).catch(() => {});
+});
 $("go").addEventListener("click", sync);
