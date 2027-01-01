@@ -1,5 +1,7 @@
 # 视频提取器 · VideoGrabber
 
+**[简体中文](README.md)** | [English](README.en.md)
+
 一个完全跑在本地的视频/音频下载工具。双击启动一个小服务，浏览器里贴链接即可把视频存到本机。
 
 > 只用来自行备份和学习，下载内容的版权归原平台与作者所有。
@@ -16,38 +18,37 @@
 - **登录状态同步**：配套浏览器扩展，一键把登录态同步给本地服务
 - **零第三方 Web 依赖**：后端用 Python 标准库 `http.server`，无需 Flask/FastAPI
 
-## 运作原理 / How It Works
+## 运作原理
 
 > 全部解析、下载、合并、转码都在你本机完成，不上传任何文件。
-> Everything runs locally on your machine with zero cloud uploads.
 
 ```mermaid
 flowchart TD
-    A["粘贴链接或上传文件 / Paste URL or upload file"] --> B["本地网页界面 / Local web UI (127.0.0.1:8765)"]
-    C["浏览器扩展 / Browser extension"] -->|"配对口令同步 / Sync with token"| D["登录状态 / Saved cookies"]
+    A["粘贴链接或上传文件"] --> B["本地网页界面 (127.0.0.1:8765)"]
+    C["浏览器扩展"] -->|"配对口令同步"| D["登录状态 (cookies.txt)"]
 
-    B --> E{"选择操作 / Action"}
-    E -->|"下载视频 / Download video"| F["安全检查 / Safety check"]
-    F --> G{"国内平台 / CN site"}
-    G -->|"是 / Yes"| H["解析站 / Online parser"]
-    H -->|"B站或无结果时 / Fallback or HD"| I["BBDown 或 yt-dlp / BBDown or yt-dlp"]
-    G -->|"否 / No"| J["海外主通道 / Global yt-dlp"]
-    J -->|"失败 / Fallback"| K["自建备用 / Self-hosted cobalt"]
-    K -->|"失败 / Fallback"| H
+    B --> E{"选择操作"}
+    E -->|"下载视频"| F["安全检查"]
+    F --> G{"国内平台?"}
+    G -->|"是"| H["解析站"]
+    H -->|"B站兜底或无结果"| I["BBDown 或 yt-dlp"]
+    G -->|"否"| J["yt-dlp"]
+    J -->|"失败"| K["自建 cobalt"]
+    K -->|"失败"| H
 
-    D -.->|"需要登录时使用 / If login required"| I
-    D -.->|"需要登录时使用 / If login required"| J
+    D -.->|"需要登录时使用"| I
+    D -.->|"需要登录时使用"| J
 
-    H --> L["下载并合并 / Download and merge (ffmpeg)"]
+    H --> L["下载并合并 (ffmpeg)"]
     I --> L
     J --> L
     K --> L
 
-    E -->|"处理本地文件 / Local tools"| M["GIF、压缩、裁剪、音频、转格式、图片 / Local media tools"]
+    E -->|"处理本地文件"| M["GIF / 压缩 / 裁剪 / 音频 / 转格式 / 图片"]
 
-    L --> N["防重名保存到本地 / Save without overwriting"]
+    L --> N["防重名保存到本地"]
     M --> N
-    N --> O["网页列表查看与另存为 / View and save in UI"]
+    N --> O["网页列表查看与另存为"]
 ```
 
 完整图文说明（含下载时序图、安全边界与常见问题）：[docs/how-it-works.md](docs/how-it-works.md)
@@ -100,7 +101,8 @@ index.html         前端单页界面（含暗色模式）
 extension/         浏览器扩展 v1.1.0（需在本地页面复制扩展口令配对）
 bin/BBDown.exe     B站 BBDown 命令行工具
 docs/
-  how-it-works.md  中英对照运作原理与流程图 / How It Works page
+  how-it-works.md     中文运作原理页
+  how-it-works.en.md  English How It Works page
 tests/             回归测试（python tests/test_v162_fixes.py）
 release.py         一键打包与发版脚本
 installer.iss      Inno Setup 打包脚本
