@@ -7,7 +7,7 @@
 ## 特性
 
 - **纯本地运行**：服务只监听 `127.0.0.1`，解析、下载、合并全部在本机完成，不上传任何数据
-- **双通道解析**：国内平台走解析站接口，海外平台走 yt-dlp（覆盖 1800+ 站点）
+- **多通道解析**：国内平台走解析站（B站内置 BBDown 兜底），海外平台走 yt-dlp（可配自建 cobalt 兜底）
 - **画质可选**：多档画质列表，自动挑 H.264 + AAC 保证播放器兼容
 - **音视频合并**：内置 ffmpeg，分离的 DASH 流自动合成 mp4
 - **MP3 导出**：单独提取音轨转码为 mp3
@@ -15,6 +15,42 @@
 - **平台快捷入口**：点平台按钮直接跳转，复制链接后自动识别
 - **登录状态同步**：配套浏览器扩展，一键把登录态同步给本地服务
 - **零第三方 Web 依赖**：后端用 Python 标准库 `http.server`，无需 Flask/FastAPI
+
+## 运作原理 / How It Works
+
+> 全部解析、下载、合并、转码都在你本机完成，不上传任何文件。
+> Everything runs locally on your machine with zero cloud uploads.
+
+```mermaid
+flowchart TD
+    A["粘贴链接或上传文件 / Paste URL or upload file"] --> B["本地网页界面 / Local web UI (127.0.0.1:8765)"]
+    C["浏览器扩展 / Browser extension"] -->|"配对口令同步 / Sync with token"| D["登录状态 / Saved cookies"]
+
+    B --> E{"选择操作 / Action"}
+    E -->|"下载视频 / Download video"| F["安全检查 / Safety check"]
+    F --> G{"国内平台 / CN site"}
+    G -->|"是 / Yes"| H["解析站 / Online parser"]
+    H -->|"B站或无结果时 / Fallback or HD"| I["BBDown 或 yt-dlp / BBDown or yt-dlp"]
+    G -->|"否 / No"| J["海外主通道 / Global yt-dlp"]
+    J -->|"失败 / Fallback"| K["自建备用 / Self-hosted cobalt"]
+    K -->|"失败 / Fallback"| H
+
+    D -.->|"需要登录时使用 / If login required"| I
+    D -.->|"需要登录时使用 / If login required"| J
+
+    H --> L["下载并合并 / Download and merge (ffmpeg)"]
+    I --> L
+    J --> L
+    K --> L
+
+    E -->|"处理本地文件 / Local tools"| M["GIF、压缩、裁剪、音频、转格式、图片 / Local media tools"]
+
+    L --> N["防重名保存到本地 / Save without overwriting"]
+    M --> N
+    N --> O["网页列表查看与另存为 / View and save in UI"]
+```
+
+完整图文说明（含下载时序图、安全边界与常见问题）：[docs/how-it-works.md](docs/how-it-works.md)
 
 ## 支持的平台
 
@@ -63,6 +99,8 @@ vg/
 index.html         前端单页界面（含暗色模式）
 extension/         浏览器扩展 v1.1.0（需在本地页面复制扩展口令配对）
 bin/BBDown.exe     B站 BBDown 命令行工具
+docs/
+  how-it-works.md  中英对照运作原理与流程图 / How It Works page
 tests/             回归测试（python tests/test_v162_fixes.py）
 release.py         一键打包与发版脚本
 installer.iss      Inno Setup 打包脚本
@@ -93,7 +131,7 @@ downloads/     默认下载目录
 # 单文件 exe（内含 Python、yt-dlp、ffmpeg）
 pyinstaller --onefile --name VideoGrabber ^
   --add-data "index.html;." --add-data "extension;extension" ^
-  --add-binary "ffmpeg.exe;." --collect-all yt_dlp server.py
+  --add-binary "ffmpeg.exe;." --collect-all yt_dlp --collect-submodules vg server.py
 
 # 安装程序
 ISCC installer.iss
